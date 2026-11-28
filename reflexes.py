@@ -194,8 +194,10 @@ PAGE_SIGNALS = r"""
 # Finds the button to press for the current cookie banner under ``policy`` ("reject" or "accept").
 # Returns {node, label, kind} or {node: null, available: [...kinds]}.
 FIND_CONSENT_BUTTON = r"""
-(policy) => {
+(policy, anyOverlay) => {
 """ + _SHARED_JS + r"""
+  // anyOverlay: the decision model confirmed a banner whose wording the rules don't know
+  // (another language, unusual phrasing), so search every overlay, not only consent-worded ones.
   const order = policy === 'accept' ? ['accept', 'reject', 'close'] : ['reject', 'close'];
   const candidates = [];
   for (const [name, container, reject, accept] of CMPS) {
@@ -203,7 +205,7 @@ FIND_CONSENT_BUTTON = r"""
     for (const el of q(reject).filter(vis)) candidates.push({ el, kind: 'reject', src: 'cmp:' + name });
     for (const el of q(accept).filter(vis)) candidates.push({ el, kind: 'accept', src: 'cmp:' + name });
   }
-  const scopes = overlays().filter((o) => CONSENT_RE.test(textOf(o)));
+  const scopes = overlays().filter((o) => anyOverlay || CONSENT_RE.test(textOf(o)));
   if (!scopes.length && CONSENT_RE.test((document.body && document.body.innerText || '').slice(0, 3000))) scopes.push(document.body);
   for (const scope of scopes) {
     for (const el of controlsIn(scope)) {

@@ -88,6 +88,46 @@ PAGES = {
     # A spinner stays visible on a page whose content is already there (rules: unsure).
     "/busy-but-ready": _page("Live blog", ARTICLE + """
       <div class="loading-indicator" style="position:fixed;top:8px;right:8px;width:24px;height:24px;border:3px solid #999;border-radius:50%"></div>"""),
+    # Consent wall: the article stays hidden until a choice is made (common on news sites).
+    "/cookie/wall": _page("Daily Ledger", """
+      <div id="content" style="display:none">""" + ARTICLE.replace("Field notes on browser automation",
+                                                                  "Council approves riverside park") + """</div>
+      <div class="modal" data-banner role="dialog" aria-modal="true"><div>
+        <h2>Before you continue</h2>
+        <p>We and 214 partners use cookies and similar technologies to store and access information on your device.</p>
+        <button onclick="choose('accepted')">Accept all</button>
+        <button onclick="choose('rejected')">Reject all</button>
+      </div></div>
+      <script>function choose(v){window.consent=v;document.querySelector('[data-banner]').remove();
+        document.getElementById('content').style.display='block';}</script>"""),
+    # German consent wall whose wording avoids every keyword the rules know ("cookie", "consent",
+    # "Datenschutz"...): the rules are unsure, the decision model has to recognise it.
+    "/cookie/unlabelled": _page("Stadtanzeiger", """
+      <div id="content" style="display:none">""" + ARTICLE.replace("Field notes on browser automation",
+                                                                  "Stadtrat beschließt neuen Uferpark") + """</div>
+      <div class="modal" data-banner role="dialog" aria-modal="true"><div>
+        <h2>Willkommen beim Stadtanzeiger</h2>
+        <p>Wir und unsere 186 Partner speichern Kennungen auf Ihrem Gerät und verarbeiten Nutzungsdaten,
+           um Inhalte und Werbung zu personalisieren und Reichweite zu messen.</p>
+        <button onclick="choose('accepted')">Alle akzeptieren</button>
+        <button onclick="choose('rejected')">Alle ablehnen</button>
+      </div></div>
+      <script>function choose(v){window.consent=v;document.querySelector('[data-banner]').remove();
+        document.getElementById('content').style.display='block';}</script>"""),
+    # Search whose results page renders after 2.5 s behind a spinner (typical client-side app).
+    "/search": _page("Docs search", """
+      <h1>Search the docs</h1>
+      <form action="/results" method="get"><input name="q" aria-label="Search docs" placeholder="Search docs">
+        <button type="submit">Search</button></form>"""),
+    "/results": _page("Results", """
+      <div id="app"><div class="spinner" style="width:40px;height:40px;border:4px solid #ccc;border-top-color:#333;border-radius:50%"></div><p>Loading…</p></div>
+      <script>setTimeout(() => {
+        const q = new URLSearchParams(location.search).get('q') || '';
+        document.getElementById('app').innerHTML = '<h1>Results for ' + q.replace(/[<>&]/g, '') + '</h1><ol>' +
+          ['Getting started with WebDriver BiDi', 'Navigating and waiting for loads', 'Handling user prompts',
+           'Locating elements', 'Capturing screenshots'].map(t => '<li><a href="/">' + t + '</a> ' +
+          'A guide page with examples, edge cases and links to the specification.</li>').join('') + '</ol>';
+      }, 2500);</script>"""),
     "/blocked": _page("Just a moment...", """
       <h1>Checking your browser before accessing the site.</h1>
       <p>This process is automatic. Please verify you are human to continue.</p>"""),

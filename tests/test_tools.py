@@ -77,6 +77,17 @@ class HandlerTests(unittest.TestCase):
     def test_requirements(self):
         self.assertTrue(tools.check_requirements())
 
+    def test_yaml_off_is_understood(self):
+        """`hermes config set ... reflexes off` stores YAML `off`, which loads as False."""
+        values = {"reflexes": False, "cookie_policy": False}
+        tools.set_config_reader(lambda key, default=None: values.get(key, default))
+        try:
+            s = tools.reflex_settings()
+            self.assertEqual(s.mode, "off")
+            self.assertEqual(s.cookie_policy, "off")
+        finally:
+            tools.set_config_reader(lambda key, default=None: default)
+
 
 class IdleReleaseTests(unittest.TestCase):
     def test_idle_session_is_released_and_busy_one_is_not(self):

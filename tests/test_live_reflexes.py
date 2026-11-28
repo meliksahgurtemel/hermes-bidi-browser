@@ -107,6 +107,13 @@ class LiveReflexTests(unittest.TestCase):
         for key in ("cookie_banner", "waited_ms", "blocked", "decider_ms"):
             self.assertNotIn(key, step)
 
+    def test_unknown_wording_is_left_to_the_model(self):
+        if SETTINGS["reflexes"] != "rules":
+            self.skipTest("rules mode only")
+        out = self.goto("/cookie/unlabelled", {"js": "window.consent ?? null"})
+        self.assertNotIn("cookie_banner", out["steps"][0], "rules alone don't recognise this banner")
+        self.assertIsNone(out["steps"][1]["result"])
+
     def test_off_mode(self):
         SETTINGS["reflexes"] = "off"
         try:
@@ -149,6 +156,13 @@ class LiveDeciderTests(LiveReflexTests.__mro__[0]):  # same fixtures and setup
         self.assertIn("decider_ms", step, step)
         self.assertTrue(step.get("cookie_banner", "").startswith("left open"), step)
         self.assertIsNone(out["steps"][1]["result"], "neither 'Continue' nor 'Preferences' is pressed")
+
+    def test_model_confirmed_banner_in_unknown_wording_is_rejected(self):
+        out = self.goto("/cookie/unlabelled", {"js": "window.consent ?? null"})
+        step = out["steps"][0]
+        self.assertIn("decider_ms", step, step)
+        self.assertTrue(step.get("cookie_banner", "").startswith("dismissed: reject"), step)
+        self.assertEqual(out["steps"][1]["result"], "rejected")
 
     def test_spinner_on_a_full_page_does_not_wait(self):
         out = self.goto("/busy-but-ready")

@@ -131,10 +131,16 @@ def reflex_settings() -> ReflexSettings:
             return default
         return default if value is None else value
 
+    def word(value) -> str:
+        # YAML 1.1 reads a bare `off` (what `hermes config set ... off` writes) as boolean False.
+        if value is False:
+            return "off"
+        return str(value).strip().lower()
+
     s = ReflexSettings()
-    mode = str(get("reflexes", rx.RULES)).strip().lower()
+    mode = word(get("reflexes", rx.RULES))
     s.mode = mode if mode in rx.MODES else rx.RULES
-    policy = str(get("cookie_policy", "reject")).strip().lower()
+    policy = word(get("cookie_policy", "reject"))
     s.cookie_policy = policy if policy in ("reject", "accept", "off") else "reject"
     s.loading_wait_s = float(_bounded_int(get("loading_wait_s", 8), 8, 0, 60))
     s.decider_images = dm._truthy(get("decider_images", False))
@@ -489,7 +495,9 @@ class _Run:
         out: dict = {}
 
         if navigated and verdict.cookie and s.cookie_policy != "off":
-            out["cookie_banner"] = self._dismiss(ctx, record)
+            # The model confirmed a banner the rules could not read: search every overlay.
+            model_found = rx.judge(sig).cookie is None
+            out["cookie_banner"] = self._dismiss(ctx, record, any_overlay=model_found)
             if out["cookie_banner"].startswith("dismissed"):
                 time.sleep(min(0.3, self.remaining()))
                 sig = self._signals(ctx) or sig
@@ -587,7 +595,7 @@ class _Run:
         record["decider"].append(entry)
         return decision
 
-    def _dismiss(self, ctx: str, record: dict) -> str:
+    def _dismiss(self, ctx: str, record: dict, any_overlay: bool = False) -> str:
         """Click the banner's reject (or, if allowed, accept) button, in the page or a consent iframe."""
         policy = self.settings.cookie_policy
         targets = [ctx]
@@ -601,7 +609,8 @@ class _Run:
         available: set = set()
         for target in targets:
             try:
-                hit = self.client.call_function(target, rx.FIND_CONSENT_BUTTON, [policy], sandbox=SANDBOX)
+                hit = self.client.call_function(target, rx.FIND_CONSENT_BUTTON, [policy, any_overlay],
+                                                 sandbox=SANDBOX)
             except bc.BiDiError:
                 continue
             node = (hit or {}).get("node")
@@ -990,7 +999,7 @@ def run_steps(session: BrowserSession, steps: list, timeout_s: float,
     summary: dict = {"ok": ok, "steps": results}
     if blocked:
         summary["blocked"] = blocked
-    if run.settings.mode != rx.OFF:
+    if run.settings.mode != rx.OFF or hermes_session:  # evals check which mode each chat really ran
         run.telemetry.write({"kind": "batch", "ts": round(time.time(), 3), "session": hermes_session,
                              "mode": run.settings.mode, "steps": len(results), "ok": ok,
                              "ms": round((time.monotonic() - started) * 1000), **run.reflex_totals})

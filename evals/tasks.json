@@ -1,0 +1,142 @@
+{
+  "description": "Browser tasks for the reflexes A/B. Suite 'fixtures': deterministic pages on the local fixture site ({base}), graded by exact strings. Suite 'live': read-only tasks on real sites (no sign-in, no cart, no booking), auto-graded for a plausible answer (expect_regex, and none of fail_if_any); spot-check them.",
+  "tasks": [
+    {
+      "id": "consent_wall",
+      "saves": "cookie banner: the article is hidden until a choice is made",
+      "prompt": "Using the Zen browser tools, open {base}/cookie/wall and tell me the main headline of the article.",
+      "expect_any": [
+        "Council approves riverside park"
+      ],
+      "suite": "fixtures"
+    },
+    {
+      "id": "consent_unlabelled",
+      "saves": "cookie banner the rules can't read (German, no consent keywords): only the decision model recognises it",
+      "prompt": "Using the Zen browser tools, open {base}/cookie/unlabelled and tell me the main headline of the article.",
+      "expect_any": [
+        "Stadtrat beschließt neuen Uferpark",
+        "Stadtrat beschliesst neuen Uferpark"
+      ],
+      "suite": "fixtures"
+    },
+    {
+      "id": "slow_app",
+      "saves": "waiting: content renders 2 s after load",
+      "prompt": "Using the Zen browser tools, open {base}/slow and tell me how many paragraphs the article has (not counting the navigation line).",
+      "expect_any": [
+        "8",
+        "eight"
+      ],
+      "suite": "fixtures"
+    },
+    {
+      "id": "slow_search",
+      "saves": "waiting: results render 2.5 s after submitting the search",
+      "prompt": "Using the Zen browser tools, open {base}/search, search for 'bidi', and tell me the title of the first result.",
+      "expect_any": [
+        "Getting started with WebDriver BiDi"
+      ],
+      "suite": "fixtures"
+    },
+    {
+      "id": "control_wikipedia",
+      "saves": "nothing (control: a clean real page, measures reflex overhead)",
+      "prompt": "Using the Zen browser tools, open https://en.wikipedia.org/wiki/WebDriver and tell me in which year WebDriver became a W3C Recommendation.",
+      "expect_any": [
+        "2018"
+      ],
+      "suite": "fixtures"
+    },
+    {
+      "id": "live_amazon",
+      "suite": "live",
+      "saves": "real consent / location prompts, heavy JS results page",
+      "prompt": "Using the Zen browser tools, open https://www.amazon.com, search for 'kindle paperwhite', and tell me the title and price of the first search result. Do not sign in or add anything to the cart.",
+      "expect_regex": "(\\$|USD|TRY|TL|€|£)\\s?\\d|\\d[\\d.,]*\\s?(\\$|USD|TRY|TL|€|£)",
+      "fail_if_any": [
+        "captcha",
+        "blocked",
+        "couldn't",
+        "could not",
+        "unable",
+        "can't access",
+        "cannot access",
+        "access denied",
+        "robot"
+      ]
+    },
+    {
+      "id": "live_google_flights",
+      "suite": "live",
+      "saves": "Google consent interstitial, slow client-side results",
+      "prompt": "Using the Zen browser tools, open https://www.google.com/travel/flights and find the cheapest one-way economy flight from Istanbul to Berlin on January 15, 2027. Tell me the airline and the price. Do not book anything.",
+      "expect_regex": "(\\$|USD|TRY|TL|€|£)\\s?\\d|\\d[\\d.,]*\\s?(\\$|USD|TRY|TL|€|£)",
+      "fail_if_any": [
+        "captcha",
+        "blocked",
+        "couldn't",
+        "could not",
+        "unable",
+        "can't access",
+        "cannot access",
+        "access denied",
+        "robot"
+      ]
+    },
+    {
+      "id": "live_booking",
+      "suite": "live",
+      "saves": "consent banner, sign-in popups, date picker, slow results",
+      "prompt": "Using the Zen browser tools, open https://www.booking.com and search for hotels in Lisbon from January 15 to January 17, 2027 for 2 adults. Tell me the name and total price of the first result. Do not sign in or book.",
+      "expect_regex": "(\\$|USD|TRY|TL|€|£)\\s?\\d|\\d[\\d.,]*\\s?(\\$|USD|TRY|TL|€|£)",
+      "fail_if_any": [
+        "captcha",
+        "blocked",
+        "couldn't",
+        "could not",
+        "unable",
+        "can't access",
+        "cannot access",
+        "access denied",
+        "robot"
+      ]
+    },
+    {
+      "id": "live_allrecipes",
+      "suite": "live",
+      "saves": "consent banner and ad overlays on a content site",
+      "prompt": "Using the Zen browser tools, open https://www.allrecipes.com, search for 'chocolate chip cookies', and tell me the name of the first recipe in the results and how many ratings it has.",
+      "expect_regex": "\\d",
+      "fail_if_any": [
+        "captcha",
+        "blocked",
+        "couldn't",
+        "could not",
+        "unable",
+        "can't access",
+        "cannot access",
+        "access denied",
+        "robot"
+      ]
+    },
+    {
+      "id": "live_guardian",
+      "suite": "live",
+      "saves": "Sourcepoint consent (iframe) on a news site",
+      "prompt": "Using the Zen browser tools, open https://www.theguardian.com/europe and tell me the top headline on the page.",
+      "expect_regex": "\\w{4,}.*\\w{4,}",
+      "fail_if_any": [
+        "captcha",
+        "blocked",
+        "couldn't",
+        "could not",
+        "unable",
+        "can't access",
+        "cannot access",
+        "access denied",
+        "robot"
+      ]
+    }
+  ]
+}
