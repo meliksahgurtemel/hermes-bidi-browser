@@ -263,6 +263,44 @@ class StepRunnerOfflineTests(unittest.TestCase):
         self.assertNotIn("start_command", help_info)
         self.assertIn("WebDriver", help_info["hint"])
 
+    def test_direct_connection_help_picks_installed_browser(self):
+        orig_has = tools._has_executable
+        try:
+            tools._has_executable = lambda c: c == "firefox"
+            help_info = tools._connection_help(bc.BiDiConnectionError("refused"), mode=bc.DIRECT)
+            self.assertTrue(help_info["start_command"].endswith("launch_firefox.sh"), help_info)
+            self.assertIn("launch_zen.sh", help_info["hint"])
+            self.assertIn("launch_librewolf.sh", help_info["hint"])
+
+            tools._has_executable = lambda c: c == "librewolf"
+            help_info = tools._connection_help(bc.BiDiConnectionError("refused"), mode=bc.DIRECT)
+            self.assertTrue(help_info["start_command"].endswith("launch_librewolf.sh"), help_info)
+
+            tools._has_executable = lambda c: False
+            help_info = tools._connection_help(bc.BiDiConnectionError("refused"), mode=bc.DIRECT)
+            self.assertEqual(help_info["start_command"], tools.LAUNCH_COMMAND)
+        finally:
+            tools._has_executable = orig_has
+
+    def test_busy_connection_help_prefers_running_launcher_pid(self):
+        import os
+        import tempfile
+
+        orig_has = tools._has_executable
+        orig_dir = tools._plugin_data_dir
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                run_dir = Path(tmp) / "run"
+                run_dir.mkdir()
+                (run_dir / "firefox.pid").write_text(str(os.getpid()), encoding="utf-8")
+                tools._has_executable = lambda c: c == "zen"
+                tools._plugin_data_dir = lambda: Path(tmp)
+                help_info = tools._connection_help(bc.BiDiSessionBusy("locked"), mode=bc.DIRECT)
+                self.assertTrue(help_info["start_command"].endswith("launch_firefox.sh --restart"), help_info)
+        finally:
+            tools._has_executable = orig_has
+            tools._plugin_data_dir = orig_dir
+
     def test_invalid_wait_rejected_on_goto_and_reload(self):
         client = _StubClient()
         session = self._session_with(client)

@@ -14,7 +14,9 @@ import importlib.util
 import ipaddress
 import json
 import logging
+import os
 import re
+import shutil
 import threading
 import time
 import urllib.parse
@@ -50,7 +52,28 @@ ReflexSettings = rx.ReflexSettings  # re-exported for callers and tests
 logger = logging.getLogger(__name__)
 
 PLUGIN_NAME = "bidi-browser"
-LAUNCH_COMMAND = str(Path(__file__).resolve().parent / "launchers" / "launch_zen.sh")
+_LAUNCHERS_DIR = Path(__file__).resolve().parent / "launchers"
+LAUNCH_COMMAND = str(_LAUNCHERS_DIR / "launch_zen.sh")
+_BROWSER_LAUNCHERS: tuple[tuple[str, str, tuple[str, ...]], ...] = (
+    ("zen", "launch_zen.sh", (
+        "/Applications/Zen.app/Contents/MacOS/zen",
+        "~/Applications/Zen.app/Contents/MacOS/zen",
+        "zen", "zen-browser", "/opt/zen/zen", "/opt/zen-browser/zen",
+    )),
+    ("firefox", "launch_firefox.sh", (
+        "/Applications/Firefox.app/Contents/MacOS/firefox",
+        "~/Applications/Firefox.app/Contents/MacOS/firefox",
+        "/Applications/Firefox Developer Edition.app/Contents/MacOS/firefox",
+        "/Applications/Firefox Nightly.app/Contents/MacOS/firefox",
+        "firefox", "firefox-esr",
+        "/usr/lib/firefox/firefox", "/opt/firefox/firefox", "/snap/bin/firefox",
+    )),
+    ("librewolf", "launch_librewolf.sh", (
+        "/Applications/LibreWolf.app/Contents/MacOS/librewolf",
+        "~/Applications/LibreWolf.app/Contents/MacOS/librewolf",
+        "librewolf", "/usr/lib/librewolf/librewolf", "/opt/librewolf/librewolf",
+    )),
+)
 CONFIG_KEYS = ("connection_mode", "ws_url", "webdriver_url", "browser_binary", "command_timeout_s")
 
 DEFAULT_TIMEOUT_S = 60
@@ -166,6 +189,35 @@ def short_url(url: Any, limit: int = 200) -> Any:
     return url if len(url) <= limit else url[: limit - 1] + "…"
 
 
+def _has_executable(candidate: str) -> bool:
+    if candidate.startswith("/") or candidate.startswith("~"):
+        path = Path(candidate).expanduser()
+        return path.is_file() and os.access(path, os.X_OK)
+    return shutil.which(candidate) is not None
+
+
+def _detect_launcher(prefer_running: bool = False) -> tuple[str, list[str]]:
+    """Pick the best launcher script: a running launcher's pid on restart, else first installed
+    Gecko browser (Zen -> Firefox -> LibreWolf), with remaining launcher names for the hint."""
+    if prefer_running:
+        data_dir = _plugin_data_dir()
+        if data_dir is not None:
+            for name, script, _ in _BROWSER_LAUNCHERS:
+                pid_file = data_dir / "run" / f"{name}.pid"
+                try:
+                    pid = int(pid_file.read_text(encoding="utf-8").strip())
+                    os.kill(pid, 0)
+                    others = [s for _, s, _ in _BROWSER_LAUNCHERS if s != script]
+                    return str(_LAUNCHERS_DIR / script), others
+                except (OSError, ValueError):
+                    continue
+    for _, script, candidates in _BROWSER_LAUNCHERS:
+        if any(_has_executable(c) for c in candidates):
+            others = [s for _, s, _ in _BROWSER_LAUNCHERS if s != script]
+            return str(_LAUNCHERS_DIR / script), others
+    return LAUNCH_COMMAND, [s for _, s, _ in _BROWSER_LAUNCHERS[1:]]
+
+
 def _connection_help(exc: Exception, mode: Optional[str] = None) -> dict:
     """Structured error for an unreachable or locked browser."""
     if mode is None:
@@ -177,13 +229,17 @@ def _connection_help(exc: Exception, mode: Optional[str] = None) -> dict:
         return {"error": str(exc),
                 "hint": "Check that your WebDriver BiDi server (e.g. geckodriver) is running at webdriver_url, then retry."}
     if isinstance(exc, bc.BiDiSessionBusy):
-        return {"error": str(exc), "locked": True, "start_command": f"{LAUNCH_COMMAND} --restart",
+        cmd, others = _detect_launcher(prefer_running=True)
+        alt = " / ".join(others)
+        return {"error": str(exc), "locked": True, "start_command": f"{cmd} --restart",
                 "hint": "Another automation client holds the browser, or a previous Hermes run crashed. "
-                        "Ask the user before restarting: start_command (or launch_firefox.sh / launch_librewolf.sh "
+                        f"Ask the user before restarting: start_command (or {alt} "
                         "--restart) closes the automation window's tabs."}
-    return {"error": str(exc), "start_command": LAUNCH_COMMAND,
-            "hint": "No Gecko browser is listening on the BiDi port. Run start_command (or launch_firefox.sh / "
-                    "launch_librewolf.sh) via your terminal tool to open a dedicated automation browser window, "
+    cmd, others = _detect_launcher()
+    alt = " / ".join(others)
+    return {"error": str(exc), "start_command": cmd,
+            "hint": f"No Gecko browser is listening on the BiDi port. Run start_command (or {alt}) "
+                    "via your terminal tool to open a dedicated automation browser window, "
                     "then retry. If you do not have terminal access, ask the user to run it."}
 
 
