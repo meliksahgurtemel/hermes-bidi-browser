@@ -17,6 +17,7 @@ library, and imports nothing from Hermes, so it can be reused or tested on its o
 from __future__ import annotations
 
 import asyncio
+import concurrent.futures
 import inspect
 import itertools
 import json
@@ -239,7 +240,7 @@ class BiDiClient:
         if self._closed or self._loop is None:
             raise BiDiConnectionError(self._close_reason or "not connected; call connect() first")
         timeout = self.config.command_timeout_s if timeout is None else timeout
-        return self._run(self._send(method, params or {}, timeout), timeout + 1.0)
+        return self._run(self._send(method, params or {}, timeout), timeout + 1.0, label=method)
 
     def subscribe(self, events: list[str], contexts: Optional[list[str]] = None) -> dict:
         params: dict = {"events": list(events)}
@@ -299,9 +300,9 @@ class BiDiClient:
         return self.send("browsingContext.navigate", {"context": context, "url": url, "wait": wait},
                          timeout=timeout or max(self.config.command_timeout_s, 60.0))
 
-    def reload(self, context: str, wait: str = "complete") -> dict:
+    def reload(self, context: str, wait: str = "complete", timeout: Optional[float] = None) -> dict:
         return self.send("browsingContext.reload", {"context": context, "wait": wait},
-                         timeout=max(self.config.command_timeout_s, 60.0))
+                         timeout=timeout or max(self.config.command_timeout_s, 60.0))
 
     def capture_screenshot(self, context: str, origin: str = "viewport") -> str:
         """Base64 PNG of the viewport (or ``origin="document"`` for the whole page)."""
@@ -322,7 +323,8 @@ class BiDiClient:
     # ── script ───────────────────────────────────────────────────────────────
 
     def evaluate(self, context: str, expression: str, await_promise: bool = True,
-                 sandbox: Optional[str] = None, user_activation: bool = False) -> Any:
+                 sandbox: Optional[str] = None, user_activation: bool = False,
+                 timeout: Optional[float] = None) -> Any:
         """Evaluate JS in the page (or in an isolated ``sandbox`` the page can't see) and return
         the result as Python. Raises ``ScriptException`` if the script throws."""
         params = {
@@ -333,11 +335,11 @@ class BiDiClient:
             "serializationOptions": {"maxObjectDepth": 20, "maxDomDepth": 0},
             "userActivation": user_activation,
         }
-        return self._script_result(self.send("script.evaluate", params))
+        return self._script_result(self.send("script.evaluate", params, timeout=timeout))
 
     def call_function(self, context: str, function_declaration: str, arguments: Optional[list] = None,
                       await_promise: bool = True, sandbox: Optional[str] = None,
-                      user_activation: bool = False) -> Any:
+                      user_activation: bool = False, timeout: Optional[float] = None) -> Any:
         """Call ``function_declaration`` (e.g. ``"(el) => el.click()"``). Plain JSON-able
         arguments are serialized for you; pass ``node_ref(id)`` dicts for elements."""
         params = {
@@ -349,7 +351,7 @@ class BiDiClient:
             "serializationOptions": {"maxObjectDepth": 20, "maxDomDepth": 0},
             "userActivation": user_activation,
         }
-        return self._script_result(self.send("script.callFunction", params))
+        return self._script_result(self.send("script.callFunction", params, timeout=timeout))
 
     # ── input ────────────────────────────────────────────────────────────────
 
@@ -375,9 +377,12 @@ class BiDiClient:
 
     def type_text(self, context: str, text: str) -> None:
         """Type into whatever element has focus."""
+        normalized = text.replace("\r\n", "\n").replace("\r", "\n")
+        if not normalized:
+            return
         keys = []
-        for ch in text:
-            ch = "" if ch == "\n" else ch  # WebDriver's Enter key
+        for ch in normalized:
+            ch = "\ue007" if ch == "\n" else ch  # WebDriver's Enter key
             keys += [{"type": "keyDown", "value": ch}, {"type": "keyUp", "value": ch}]
         self.perform_actions(context, [{"type": "key", "id": "keyboard", "actions": keys}])
 
@@ -435,13 +440,13 @@ class BiDiClient:
         self._thread.start()
         ready.wait(5)
 
-    def _run(self, coro, timeout: float):
+    def _run(self, coro, timeout: float, label: str = "bidi"):
         future = asyncio.run_coroutine_threadsafe(coro, self._loop)
         try:
             return future.result(timeout)
-        except TimeoutError:
+        except (TimeoutError, concurrent.futures.TimeoutError):
             future.cancel()
-            raise
+            raise BiDiTimeout(label, timeout) from None
 
     async def _open(self, ws_url: str) -> None:
         kwargs: dict = {"max_size": _MAX_MESSAGE_BYTES, "ping_interval": None, "compression": None,
@@ -582,8 +587,7 @@ class BiDiClient:
                 value = {}
             raise BiDiError(value.get("error", f"HTTP {exc.code}"), value.get("message", str(exc)), label) from exc
         except (urllib.error.URLError, OSError) as exc:
-            raise BiDiConnectionError(f"{label} failed: {exc}. Is the WebDriver server running "
-                                      "(for example launchers/launch_chromium.sh)?") from exc
+            raise BiDiConnectionError(f"{label} failed: {exc}. Is the WebDriver server running?") from exc
         except ValueError as exc:
             raise BiDiError("invalid response", f"{label} did not return JSON") from exc
         return payload.get("value") or {}

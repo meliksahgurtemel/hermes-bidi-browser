@@ -75,20 +75,36 @@ After every navigation, `bidi_exec` checks the page before answering, so you don
 
 - `"cookie_banner": "dismissed: reject \"Reject all\""` means a consent banner was rejected for you.
   `"left open: ..."` means it only offers "accept" (or nothing recognisable). Leave it unless the
-  task needs it gone; accepting cookies is the user's choice.
+  task needs it gone, since accepting cookies is the user's choice.
 - `"waited_ms": 1800` means the page was still loading and the tool waited. `"still_loading": true`
   means it gave up waiting. Use `wait_for` if you know what you're waiting for.
 - `"blocked": {"kind": "captcha" | "error", ...}` means the batch stopped there. A CAPTCHA needs the
-  user; an error page (404, 403, 5xx) means the URL is wrong or unavailable. Don't retry blindly.
+  user (see Human handoff below), and an error page (404, 403, 5xx) means the URL is wrong or
+  unavailable. Don't retry blindly.
+
+## Human handoff (park and continue)
+
+When a page needs the user (a CAPTCHA, bot check, sign-in, or 2FA):
+
+1. **Park the tab quietly.** Keep it open as-is and do not focus it (`focus` is off by default) so
+   you never steal the user's window focus.
+2. **Finish independent work first.** If the task also involves other sites or tabs, open a
+   background `new_tab` and complete those parts before interrupting the user.
+3. **Prompt with `clarify`.** Use Hermes's `clarify` tool (when available, otherwise ask in your
+   reply) naming the parked tab number and URL, with clear choices such as `"Done, continue"` and
+   `"Skip this site"`. If several tabs need the user, bundle them into one prompt.
+4. **Resume on that tab.** Once the user confirms, call `switch_tab` (or `tabs` first if tab order
+   changed) to return to the parked tab and continue.
 
 ## Rules
 
 - The browser is a separate automation profile, not the user's everyday browser. It has no saved
   logins unless the user signed in there.
 - Never type passwords, card numbers or other secrets the user did not give you for this task.
-  Ask the user to sign in themselves in the browser window.
-- Do not try to solve CAPTCHAs. Report them and ask the user to solve them in the window.
+  Park the tab and hand off to the user instead.
+- Do not try to solve CAPTCHAs. Park the tab and use the human handoff flow above.
 - If a step reports `dialog` or `dialog_open`, handle it with `{"dialog": {"accept": true}}` (or
   `false`) before anything else.
-- If `bidi_exec` reports a connection error, call `bidi_status` and give the user its
-  `start_command`.
+- If `bidi_exec` reports a connection error, run its `start_command` (or call `bidi_status` to get it)
+  via your terminal tool to start the dedicated automation browser, then retry. Ask the user first if
+  you do not have terminal access, and always ask before running `--restart` because it closes tabs.

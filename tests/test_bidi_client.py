@@ -214,6 +214,17 @@ class DirectModeTests(unittest.TestCase):
         self.assertIn("session.end", self.browser.methods())
         self.assertFalse(self.client.connected)
 
+    def test_type_text_empty_and_crlf(self):
+        before = len(self.browser.received)
+        self.client.type_text("ctx-1", "")
+        self.assertEqual(len(self.browser.received), before, "empty text sends no input command")
+        # FakeBrowser returns unknown command for input.performActions, so catch BiDiError and inspect payload.
+        with self.assertRaises(bc.BiDiError):
+            self.client.type_text("ctx-1", "a\r\nb")
+        sent = self.browser.received[-1]["params"]["actions"][0]["actions"]
+        values = [a["value"] for a in sent if a["type"] == "keyDown"]
+        self.assertEqual(values, ["a", "\ue007", "b"])
+
 
 class WebDriverModeTests(unittest.TestCase):
     def setUp(self):

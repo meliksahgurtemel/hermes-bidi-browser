@@ -130,7 +130,7 @@ class LiveZenTests(unittest.TestCase):
         self.assertIn("example.com", out["steps"][1]["url"])
 
     def test_dialog_stays_open_until_handled(self):
-        out = run({"js": "setTimeout(() => { window.answer = confirm('Delete it?'); }, 50); 1"}, {"wait": 300})
+        out = run({"js": "setTimeout(() => { window.answer = confirm('Delete it?'); }, 50); 1"}, {"wait": 1200})
         self.assertEqual(out.get("dialog_open", {}).get("message"), "Delete it?", out)
         out = run({"dialog": {"accept": True}}, {"js": "window.answer"})
         self.assertTrue(out["ok"], out)

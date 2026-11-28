@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import threading
 import time
 import urllib.parse
@@ -30,6 +31,7 @@ logger = logging.getLogger(__name__)
 ON, OFF = "on", "off"
 MODES = (ON, OFF)
 POLL_S = 0.5
+CONSENT_FRAME_PATTERN = r"sp_message|privacy-mgmt|consent|cmp|truste|trustarc|cookielaw|quantcast"
 
 # ─── in-page scripts (run in the isolated sandbox) ───────────────────────────
 
@@ -67,8 +69,8 @@ _SHARED_JS = r"""
     ['consentmanager', '#cmpbox', '.cmpboxbtnno', '.cmpboxbtnyes'],
   ];
   const CONSENT_RE = /\b(cookies?|consent|gdpr|ccpa|privacy|tracking|personali[sz]ed ads|çerez|datenschutz|confidentialité|privacidad|privacy-instellingen)\b/i;
-  const REJECT_RE = /^(reject|decline|deny|refuse|disagree)( all)?( cookies)?$|reject all|decline all|deny all|refuse all|reject (optional|non-essential|additional)|only (strictly )?(necessary|essential|required)|(necessary|essential|required) (cookies )?only|use (only )?necessary|continue without (accepting|agreeing|consent)|do not (accept|consent)|don'?t (accept|agree)|alle ablehnen|^ablehnen$|nur (notwendige|erforderliche|essenzielle)|tout refuser|^refuser$|continuer sans accepter|rechazar( todo| todas)?|rifiuta( tutto)?|alles weigeren|^weigeren$|odrzuć|recusar|reddet|tümünü reddet|zorunlu (olanlar|çerezler)/i;
-  const ACCEPT_RE = /^(ok|okay|got it|i understand|i agree|agree|yes)$|^yes,? i (agree|accept)|agree to all|(agree|accept) and (close|continue)|accept|allow (all|cookies)|agree (and|&) (close|continue)|alle akzeptieren|akzeptieren|zustimmen|tout accepter|^accepter$|aceptar|accetta|akkoord|zaakceptuj|aceitar|kabul/i;
+  const REJECT_RE = /^(reject|decline|deny|refuse|disagree)( all)?( cookies)?$|reject all|decline all|deny all|refuse all|reject (optional|non-essential|additional)|(accept )?(only )?(strictly )?(necessary|essential|required)( cookies)?$|(necessary|essential|required) (cookies )?only|use (only )?necessary|continue without (accepting|agreeing|consent)|do not (accept|consent)|don'?t (accept|agree)|alle ablehnen|^ablehnen$|nur (notwendige|erforderliche|essenzielle)|tout refuser|^refuser$|continuer sans accepter|rechazar( todo| todas)?|rifiuta( tutto)?|alles weigeren|^weigeren$|odrzuć|recusar|reddet|tümünü reddet|zorunlu (olanlar|çerezler)/i;
+  const ACCEPT_RE = /^(ok|okay|got it|i understand|i agree|agree|yes)$|^yes,? i (agree|accept)|agree to all|(agree|accept) and (close|continue)|\baccept\b|allow (all|cookies)|agree (and|&) (close|continue)|alle akzeptieren|akzeptieren|zustimmen|tout accepter|^accepter$|aceptar|accetta|akkoord|zaakceptuj|aceitar|kabul/i;
   const CLOSE_RE = /^(close|dismiss|×|✕|✖|x|no,? thanks|not now|maybe later|kapat|schließen|fermer|cerrar|chiudi)$/i;
   const CONTROLS = 'button, a, [role="button"], input[type="button"], input[type="submit"]';
   const classify = (el) => {
@@ -155,7 +157,7 @@ PAGE_SIGNALS = r"""
   out.consent = consent;
   out.overlays = overlayInfo.filter((o) => !o.consent).slice(0, 3).map((o) => ({ text: o.text.slice(0, 160), area: o.area }));
   out.consent_frames = q('iframe').filter(vis).map((f) => f.src || '')
-    .filter((s) => /sp_message|privacy-mgmt|consent|cmp|truste|trustarc|cookielaw|quantcast/i.test(s)).slice(0, 3);
+    .filter((s) => /__CONSENT_FRAME_PATTERN__/i.test(s)).slice(0, 3);
 
   // captcha
   const CAPTCHA_FRAME = /recaptcha\/(api2|enterprise)\/(anchor|bframe)|hcaptcha\.com|challenges\.cloudflare\.com|turnstile|arkoselabs|funcaptcha|geetest|captcha-delivery|perimeterx/i;
@@ -173,17 +175,22 @@ PAGE_SIGNALS = r"""
                   says_loading: /^(loading|please wait|one moment|yükleniyor|lädt|chargement|cargando)\b/i.test(text) };
 
   // errors
-  const ERR = /\b(404|page not found|not found|403|forbidden|access denied|500 internal server error|internal server error|502 bad gateway|bad gateway|503|service unavailable|this page (isn'?t|is not) available|sayfa bulunamadı)\b/i;
-  out.error_phrase = ((document.title + ' | ' + out.h1).match(ERR) || [])[0] || '';
+  const ERR_STRONG = /\b(404 not found|page not found|403 forbidden|500 internal server error|internal server error|502 bad gateway|bad gateway|503 service unavailable|service unavailable|this page (isn'?t|is not) available|sayfa bulunamadı)\b/i;
+  const ERR_WEAK = /\b(404|not found|403|forbidden|access denied|503)\b/i;
+  const errTarget = document.title + ' | ' + out.h1;
+  out.error_phrase = (errTarget.match(ERR_STRONG) || [])[0] || '';
+  if (!out.error_phrase && (out.status === 0 || out.status >= 400 || out.text_len < 1500)) {
+    out.error_phrase = (errTarget.match(ERR_WEAK) || [])[0] || '';
+  }
 
   return out;
 }
-"""
+""".replace("__CONSENT_FRAME_PATTERN__", CONSENT_FRAME_PATTERN)
 
 # Finds the button to press for the current cookie banner under ``policy`` ("reject" or "accept").
 # Returns {node, label, kind} or {node: null, available: [...kinds]}.
 FIND_CONSENT_BUTTON = r"""
-(policy) => {
+(policy, allowBodyFallback) => {
 """ + _SHARED_JS + r"""
   const order = policy === 'accept' ? ['accept', 'reject', 'close'] : ['reject', 'close'];
   const candidates = [];
@@ -193,7 +200,11 @@ FIND_CONSENT_BUTTON = r"""
     for (const el of q(accept).filter(vis)) candidates.push({ el, kind: 'accept', src: 'cmp:' + name });
   }
   const scopes = overlays().filter((o) => CONSENT_RE.test(textOf(o)));
-  if (!scopes.length && CONSENT_RE.test((document.body && document.body.innerText || '').slice(0, 3000))) scopes.push(document.body);
+  const inFrame = (() => { try { return window !== window.top; } catch (e) { return true; } })();
+  const canUseBody = inFrame || (allowBodyFallback !== false && (document.body && (document.body.innerText || '').length < 4000));
+  if (!scopes.length && canUseBody && CONSENT_RE.test((document.body && document.body.innerText || '').slice(0, 3000))) {
+    scopes.push(document.body);
+  }
   for (const scope of scopes) {
     for (const el of controlsIn(scope)) {
       const kind = classify(el);
@@ -245,16 +256,25 @@ def judge(sig: dict) -> Verdict:
         v.cookie = None  # a sizeable overlay without consent words: could be a consent wall in another language
         v.detail["cookie"] = "unlabelled overlay"
 
+    status = int(sig.get("status") or 0)
+
     captcha = sig.get("captcha") or {}
-    strong = captcha.get("phrase") or (captcha.get("frames") or captcha.get("widgets")) and text_len < 1500
+    phrase = str(captcha.get("phrase") or "")
+    strong_phrase = bool(phrase) and (
+        text_len < 2500
+        or status in (0, 403, 429, 503)
+        or any(k in phrase.lower() for k in ("just a moment", "attention required", "checking your browser",
+                                             "checking if the site connection is secure",
+                                             "access to this page has been denied"))
+    )
+    strong = strong_phrase or (captcha.get("frames") or captcha.get("widgets")) and text_len < 1500
     if strong:
         v.captcha = True
-        v.detail["captcha"] = captcha.get("phrase") or "captcha widget"
-    elif captcha.get("frames") or captcha.get("widgets"):
-        v.captcha = None  # a widget on a content-rich page: maybe just a form's challenge
-        v.detail["captcha"] = "captcha widget on a full page"
+        v.detail["captcha"] = phrase or "captcha widget"
+    elif phrase or captcha.get("frames") or captcha.get("widgets"):
+        v.captcha = None  # a widget or phrase on a content-rich page: maybe just a form or an article about bots
+        v.detail["captcha"] = phrase or "captcha widget on a full page"
 
-    status = int(sig.get("status") or 0)
     if status >= 400 or sig.get("error_phrase"):
         v.error = True
         v.detail["error"] = f"HTTP {status}" if status >= 400 else sig["error_phrase"]
@@ -282,6 +302,192 @@ def resolve(v: Verdict) -> Verdict:
     for name in v.unsure:
         setattr(v, name, False)
     return v
+
+
+# ─── runner ──────────────────────────────────────────────────────────────────
+
+_FALLBACK_CLICK_JS = "(el) => { el.scrollIntoView({ block: 'center', inline: 'center' }); el.click(); return true; }"
+
+
+@dataclass
+class ReflexSettings:
+    mode: str = ON
+    cookie_policy: str = "reject"     # reject | accept | off
+    loading_wait_s: float = 8.0
+
+
+def _bidi_error_type() -> type[Exception]:
+    """Resolve BiDiError lazily so reflexes.py stays importable without websockets installed."""
+    try:
+        from .bidi_client import BiDiError
+        return BiDiError
+    except ImportError:
+        try:
+            from bidi_client import BiDiError  # type: ignore[no-redef]
+            return BiDiError
+        except ImportError:
+            return Exception
+
+
+class ReflexRunner:
+    """Runs post-action page checks (cookie banners, loading waits, bot walls) against a BiDi client."""
+
+    def __init__(self, client: Any, settings: Optional[ReflexSettings] = None,
+                 telemetry: Optional["Telemetry"] = None, sandbox: str = "hermes-bidi",
+                 hermes_session: str = "", js_click: str = _FALLBACK_CLICK_JS):
+        self.client = client
+        self.settings = settings or ReflexSettings(mode=OFF)
+        self.telemetry = telemetry or Telemetry(None)
+        self.sandbox = sandbox
+        self.hermes_session = hermes_session
+        self._js_click = js_click
+        self._bidi_err = _bidi_error_type()
+        self.totals = {"checks": 0, "dismissed": 0, "waited_ms": 0, "blocked": 0}
+
+    def check(self, ctx: str, trigger: str, navigated: bool, deadline: float, step_index: int = 0) -> dict:
+        """Run the post-action checks. Returns extra step fields, only for things that happened."""
+        s = self.settings
+        if s.mode == OFF:
+            return {}
+        started = now_ms()
+        record: dict = {"kind": "check", "ts": round(time.time(), 3), "session": self.hermes_session,
+                        "step": step_index, "trigger": trigger, "navigated": navigated, "mode": s.mode}
+        sig = self._signals(ctx)
+        if sig is None:
+            return {}
+        record["host"] = host(sig.get("url"))
+        raw_verdict = judge(sig)
+        record["rules"] = raw_verdict.as_dict()
+        verdict = self._apply_scope(raw_verdict, navigated)
+        out: dict = {}
+
+        if navigated and verdict.cookie and s.cookie_policy != "off":
+            sig, verdict = self._dismiss_and_recheck(ctx, sig, verdict, navigated, deadline, record, out)
+
+        waited = 0.0
+        while verdict.loading and waited < s.loading_wait_s and deadline - time.monotonic() > 1.0:
+            time.sleep(POLL_S)
+            waited += POLL_S
+            sig = self._signals(ctx) or sig
+            fresh = judge(sig)
+            if not navigated:
+                fresh.cookie = False
+            if fresh.loading is None:
+                fresh.loading = True  # we started waiting on firm evidence; wait until the rules see content
+            verdict = resolve(fresh)
+        if waited:
+            out["waited_ms"] = int(waited * 1000)
+            if navigated and verdict.cookie and s.cookie_policy != "off" and "cookie_banner" not in out:
+                sig, verdict = self._dismiss_and_recheck(ctx, sig, verdict, navigated, deadline, record, out)
+        if verdict.loading:
+            out["still_loading"] = True
+
+        if verdict.captcha:
+            out["blocked"] = {
+                "kind": "captcha",
+                "detail": verdict.detail.get("captcha", ""),
+                "hint": "Leave this tab parked (do not steal focus). If you have independent work on "
+                        "other sites, finish it in a new background tab first, then use the clarify "
+                        "tool (or ask in your reply if clarify is unavailable) with this tab number "
+                        "and URL so the user can solve it when ready.",
+            }
+        elif verdict.error:
+            out["blocked"] = {"kind": "error", "detail": verdict.detail.get("error", "")}
+
+        record.update({"final": verdict.as_dict(), "result": out, "total_ms": round(now_ms() - started, 1)})
+        self.telemetry.write(record)
+        self.totals["checks"] += 1
+        self.totals["waited_ms"] += int(waited * 1000)
+        self.totals["dismissed"] += int(str(out.get("cookie_banner", "")).startswith("dismissed"))
+        self.totals["blocked"] += int("blocked" in out)
+        return out
+
+    def _signals(self, ctx: str) -> Optional[dict]:
+        try:
+            sig = self.client.call_function(ctx, PAGE_SIGNALS, [], sandbox=self.sandbox)
+            return sig if isinstance(sig, dict) else None
+        except self._bidi_err as exc:  # page mid-navigation or a dialog open: skip the reflex
+            logger.debug("reflex signals failed: %s", exc)
+            return None
+
+    @staticmethod
+    def _apply_scope(verdict: Verdict, navigated: bool) -> Verdict:
+        if not navigated:
+            verdict.cookie = False  # banners are handled after navigations only
+        return resolve(verdict)
+
+    def _dismiss_and_recheck(self, ctx: str, sig: dict, verdict: Verdict, navigated: bool,
+                             deadline: float, record: dict, out: dict) -> tuple[dict, Verdict]:
+        out["cookie_banner"] = self._dismiss(ctx, record, sig)
+        if out["cookie_banner"].startswith("dismissed"):
+            pause = min(0.3, max(0.0, deadline - time.monotonic()))
+            if pause > 0:
+                time.sleep(pause)
+            sig = self._signals(ctx) or sig
+            verdict = self._apply_scope(judge(sig), navigated)
+            if verdict.cookie:
+                out["cookie_banner"] += " (still visible)"
+        return sig, verdict
+
+    def _consent_iframes(self, ctx: str) -> list[str]:
+        """Recursively collect matching consent iframes under ``ctx``."""
+        matches: list[str] = []
+        pattern = re.compile(CONSENT_FRAME_PATTERN, re.I)
+
+        def walk(nodes: list[dict]) -> None:
+            for frame in nodes or []:
+                if pattern.search(frame.get("url") or ""):
+                    matches.append(frame["context"])
+                walk(frame.get("children") or [])
+
+        try:
+            for root in self.client.get_tree(max_depth=None, root=ctx) or []:
+                walk(root.get("children") or [])
+        except self._bidi_err:
+            pass
+        return matches
+
+    def _dismiss(self, ctx: str, record: dict, sig: Optional[dict] = None) -> str:
+        """Click the banner's reject (or, if allowed, accept) button, in the page or a consent iframe."""
+        policy = self.settings.cookie_policy
+        frames = self._consent_iframes(ctx)
+        has_top_consent = bool((sig or {}).get("consent"))
+        # When consent was detected only via an iframe, check matching iframes first and do not
+        # fall back to document.body on the main page (which could click an unrelated Close button).
+        targets: list[tuple[str, bool]] = []
+        if frames and not has_top_consent:
+            targets.extend((f, True) for f in frames)
+            targets.append((ctx, False))
+        else:
+            targets.append((ctx, not frames))
+            targets.extend((f, True) for f in frames)
+        available: set = set()
+        for target, allow_body in targets:
+            try:
+                hit = self.client.call_function(target, FIND_CONSENT_BUTTON, [policy, allow_body], sandbox=self.sandbox)
+            except self._bidi_err:
+                continue
+            node = (hit or {}).get("node")
+            if not node or not node.get("sharedId"):
+                available.update((hit or {}).get("available") or [])
+                continue
+            try:
+                self.client.click_node(target, node["sharedId"])
+            except self._bidi_err:
+                try:
+                    self.client.call_function(target, self._js_click, [{"sharedId": node["sharedId"]}],
+                                              sandbox=self.sandbox, user_activation=True)
+                except self._bidi_err as exc:
+                    record["dismiss"] = f"click failed: {exc}"
+                    return "found but could not click it"
+            record["dismiss"] = {"kind": hit.get("kind"), "label": hit.get("label"), "src": hit.get("src"),
+                                 "frame": target != ctx}
+            return f"dismissed: {hit.get('kind')} \"{hit.get('label')}\""
+        if "accept" in available and policy == "reject":
+            record["dismiss"] = "accept-only"
+            return "left open: it only offers accept (cookie_policy is reject); ask the user or click it yourself"
+        record["dismiss"] = "no button"
+        return "left open: no reject or close button found"
 
 
 # ─── telemetry ───────────────────────────────────────────────────────────────

@@ -70,7 +70,7 @@
       "id": "live_google_flights",
       "suite": "live",
       "saves": "Google consent interstitial, slow client-side results",
-      "prompt": "Using the Zen browser tools, open https://www.google.com/travel/flights and find the cheapest one-way economy flight from Istanbul to Berlin on January 15, 2027. Tell me the airline and the price. Do not book anything.",
+      "prompt": "Using the Zen browser tools, open https://www.google.com/travel/flights and find the cheapest one-way economy flight from Istanbul to Berlin on {depart_date}. Tell me the airline and the price. Do not book anything.",
       "expect_regex": "(\\$|USD|EUR|GBP|TRY|TL|€|£|₺)\\s?\\d|\\d[\\d.,]*\\s?(\\$|USD|EUR|GBP|TRY|TL|€|£|₺)",
       "fail_if_any": [
         "captcha",
@@ -88,7 +88,7 @@
       "id": "live_booking",
       "suite": "live",
       "saves": "consent banner, sign-in popups, date picker, slow results",
-      "prompt": "Using the Zen browser tools, open https://www.booking.com and search for hotels in Lisbon from January 15 to January 17, 2027 for 2 adults. Tell me the name and total price of the first result. Do not sign in or book.",
+      "prompt": "Using the Zen browser tools, open https://www.booking.com and search for hotels in Lisbon from {depart_date} to {return_date} for 2 adults. Tell me the name and total price of the first result. Do not sign in or book.",
       "expect_regex": "(\\$|USD|EUR|GBP|TRY|TL|€|£|₺)\\s?\\d|\\d[\\d.,]*\\s?(\\$|USD|EUR|GBP|TRY|TL|€|£|₺)",
       "fail_if_any": [
         "captcha",

@@ -71,3 +71,9 @@ config_schema:
       Release the browser's automation session after this many idle seconds (0 = never). Gecko
       allows one session at a time, so this lets other clients use the browser between tasks. The
       next call reconnects automatically; element numbers from before are dropped.
+  focus_tabs:
+    type: bool
+    default: false
+    description: >-
+      Bring the browser window and tab to the foreground on new_tab and switch_tab. Off by default
+      so background automation does not steal desktop focus while you work.

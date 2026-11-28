@@ -58,8 +58,8 @@ BIDI_STATUS = {
     "description": (
         "Check the WebDriver BiDi browser connection: whether a Gecko browser is reachable, which one, "
         "and its open tabs. Call this when bidi_exec reports a connection error, or before the first "
-        "browser task of a session if unsure the browser is running. It also returns the command to "
-        "start the browser."
+        "browser task of a session if unsure the browser is running. It also returns start_command, "
+        "which you can run via your terminal tool if the browser is not running yet."
     ),
     "parameters": {"type": "object", "properties": {}},
 }

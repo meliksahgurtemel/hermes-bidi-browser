@@ -24,7 +24,9 @@ Prerequisites: the plugin is enabled in Hermes and ./launchers/launch_zen.sh is 
 from __future__ import annotations
 
 import argparse
+import datetime
 import json
+import os
 import random
 import re
 import shutil
@@ -44,7 +46,8 @@ from fixtures import FixtureServer  # noqa: E402
 SETTING = "plugins.entries.bidi-browser.settings.reflexes"
 ARMS = ("off", "on")
 SESSION_RE = re.compile(r"local-[0-9a-f]{20,}")
-TELEMETRY = Path.home() / ".hermes" / "plugin-data" / "bidi-browser" / "telemetry.jsonl"
+HERMES_HOME = Path(os.environ.get("HERMES_HOME") or (Path.home() / ".hermes"))
+TELEMETRY = HERMES_HOME / "plugin-data" / "bidi-browser" / "telemetry.jsonl"
 
 
 # ─── Hermes plumbing ─────────────────────────────────────────────────────────
@@ -90,7 +93,34 @@ def export_session(session_id: str) -> dict | None:
         hermes("sessions", "export", str(path), "--format", "jsonl", "--session-id", session_id)
         if not path.exists():
             return None
-        return json.loads(path.read_text(encoding="utf-8").splitlines()[0])
+        lines = [line for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
+        return json.loads(lines[0]) if lines else None
+
+
+def clear_browser_cookies() -> None:
+    """Delete cookies over BiDi so live sites show fresh consent banners on every chat."""
+    try:
+        import bidi_client as bc
+        client = bc.BiDiClient(bc.ConnectionConfig(connect_timeout_s=5)).connect()
+        try:
+            client.send("storage.deleteCookies", {})
+        finally:
+            client.close()
+    except Exception as exc:  # noqa: BLE001 - best-effort reset
+        print(f"  WARNING: could not clear browser cookies before chat: {exc}", flush=True)
+
+
+def render_prompt(template: str, base: str, today: datetime.date | None = None) -> str:
+    anchor = today or datetime.date.today()
+    depart = anchor + datetime.timedelta(days=45)
+    ret = depart + datetime.timedelta(days=2)
+    fmt = lambda d: f"{d.strftime('%B')} {d.day}, {d.year}"  # noqa: E731
+    return (
+        template
+        .replace("{base}", base)
+        .replace("{depart_date}", fmt(depart))
+        .replace("{return_date}", fmt(ret))
+    )
 
 
 def grade(answer: str, task: dict) -> bool:
@@ -167,9 +197,10 @@ def _median(values):
     return statistics.median(values) if values else None
 
 
-def summarize(rows: list[dict], task_ids: list[str], arms: list[str]) -> str:
+def summarize(rows: list[dict], task_ids: list[str], arms: list[str],
+              suites_by_task: dict[str, str] | None = None) -> str:
     excluded = [r for r in rows if r.get("arm_ok") is False]
-    rows = [r for r in rows if r.get("arm_ok") is not False]
+    rows = [dict(r) for r in rows if r.get("arm_ok") is not False]
     lines = []
     if excluded:
         lines += [f"> {len(excluded)} chat(s) excluded: the plugin ran a different reflex mode than the arm.", ""]
@@ -204,22 +235,35 @@ def summarize(rows: list[dict], task_ids: list[str], arms: list[str]) -> str:
         group = [r for r in rows if r["arm"] == arm]
         if group:
             lines.append(row_for("all", arm, group))
-    base_arm ="off" if any(r["arm"] == "off" for r in rows) else (arms[0] if arms else None)
-    base = [r for r in rows if r["arm"] == base_arm]
-    if base:
-        lines.append("")
+    base_arm = "off" if any(r["arm"] == "off" for r in rows) else (arms[0] if arms else None)
+
+    def _deltas(subset: list[dict], prefix: str) -> None:
+        base = [r for r in subset if r["arm"] == base_arm]
+        if not base:
+            return
         for arm in arms:
             if arm == base_arm:
                 continue
-            group = [r for r in rows if r["arm"] == arm]
+            group = [r for r in subset if r["arm"] == arm]
             if not group:
                 continue
             parts = []
-            for key, name in (("llm_calls", "LLM calls"), ("wall_s", "wall time"), ("prompt_tokens", "prompt tokens"), ("output_tokens", "output tokens")):
+            for key, name in (("llm_calls", "LLM calls"), ("wall_s", "wall time"),
+                              ("prompt_tokens", "prompt tokens"), ("output_tokens", "output tokens")):
                 b, a = sum(r.get(key) or 0 for r in base), sum(r.get(key) or 0 for r in group)
                 if b:
                     parts.append(f"{name} {100 * (a - b) / b:+.0f}%")
-            lines.append(f"- **{arm} vs {base_arm}** (totals over all chats): " + ", ".join(parts))
+            lines.append(f"- **{prefix}{arm} vs {base_arm}** (totals): " + ", ".join(parts))
+
+    if base_arm:
+        lines.append("")
+        _deltas(rows, "")
+        if suites_by_task:
+            suites = list(dict.fromkeys(suites_by_task.get(t, "fixtures") for t in task_ids))
+            if len(suites) > 1:
+                for suite in suites:
+                    subset = [r for r in rows if suites_by_task.get(r["task"], "fixtures") == suite]
+                    _deltas(subset, f"{suite} — ")
     return "\n".join(lines)
 
 
@@ -235,17 +279,21 @@ def main() -> int:
     parser.add_argument("--model", default=None, help="pin the Hermes model (default: your configured one)")
     parser.add_argument("--timeout", type=float, default=240, help="seconds per chat")
     parser.add_argument("--seed", type=int, default=7)
+    parser.add_argument("--keep-cookies", action="store_true",
+                        help="do not clear browser cookies between chats (default clears them so consent banners reappear)")
     parser.add_argument("--report", type=Path, help="print the summary of a saved results file and exit")
     args = parser.parse_args()
 
     spec = json.loads((HERE / "tasks.json").read_text(encoding="utf-8"))["tasks"]
+    suites_by_task = {t["id"]: t.get("suite", "fixtures") for t in spec}
     if args.report:
         rows = [json.loads(line) for line in args.report.read_text(encoding="utf-8").splitlines() if line.strip()]
         by_id = {t["id"]: t for t in spec}
         for row in rows:  # re-grade saved answers with the current graders
             if row.get("answer") is not None and row["task"] in by_id:
                 row["success"] = grade(row["answer"], by_id[row["task"]])
-        print(summarize(rows, [t["id"] for t in spec], [a for a in ARMS if any(r["arm"] == a for r in rows)]))
+        print(summarize(rows, [t["id"] for t in spec], [a for a in ARMS if any(r["arm"] == a for r in rows)],
+                        suites_by_task))
         return 0
 
     arms = [a.strip() for a in args.arms.split(",") if a.strip()]
@@ -278,7 +326,9 @@ def main() -> int:
                     for arm in order:
                         n += 1
                         set_arm(arm)
-                        prompt = task["prompt"].replace("{base}", base)
+                        if not args.keep_cookies:
+                            clear_browser_cookies()
+                        prompt = render_prompt(task["prompt"], base)
                         chat = run_chat(prompt, args.timeout, args.model)
                         row = {"task": task["id"], "arm": arm, "run": run, **chat}
                         if chat["session"]:
@@ -304,7 +354,7 @@ def main() -> int:
         set_arm(original)
         print(f"restored {SETTING} = {original or '(default)'}")
 
-    summary = summarize(rows, [t["id"] for t in tasks], arms)
+    summary = summarize(rows, [t["id"] for t in tasks], arms, suites_by_task)
     summary_path = results_path.with_suffix(".md")
     model = next((r.get("model") for r in rows if r.get("model")), "unknown")
     summary_path.write_text(f"# bidi-browser reflex eval, {stamp}\n\nModel: {model}. Runs per task and arm: "

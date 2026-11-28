@@ -61,8 +61,8 @@ gecko_main() {
 
   while [[ $# -gt 0 ]]; do
     case "$1" in
-      --port) port="$2"; shift 2 ;;
-      --profile) profile="$2"; shift 2 ;;
+      --port) [[ $# -ge 2 ]] || { echo "--port requires a value" >&2; return 1; }; port="$2"; shift 2 ;;
+      --profile) [[ $# -ge 2 ]] || { echo "--profile requires a value" >&2; return 1; }; profile="$2"; shift 2 ;;
       --headless) headless=1; shift ;;
       --status) action="status"; shift ;;
       --stop) action="stop"; shift ;;
@@ -75,30 +75,35 @@ gecko_main() {
   profile="${profile:-$data_root/profiles/$name}"
   local run_dir="$data_root/run"
   local pid_file="$run_dir/$name.pid"
+  local port_file="$run_dir/$name.port"
   local log_file="$run_dir/$name.log"
   local ws_url="ws://127.0.0.1:$port/session"
 
-  local pid=""
+  local pid="" running_port=""
   if [[ -f "$pid_file" ]]; then
     pid="$(cat "$pid_file")"
     kill -0 "$pid" 2>/dev/null || pid=""
+  fi
+  if [[ -n "$pid" && -f "$port_file" ]]; then
+    running_port="$(cat "$port_file")"
   fi
 
   case "$action" in
     status)
       if [[ -n "$pid" ]]; then
-        echo "$name running (pid $pid), BiDi $( _port_open "$port" && echo "listening on $ws_url" || echo "not listening on $port")"
+        local check_port="${running_port:-$port}"
+        echo "$name running (pid $pid), BiDi $( _port_open "$check_port" && echo "listening on ws://127.0.0.1:$check_port/session" || echo "not listening on $check_port")"
       else
         echo "$name not running (no live pid in $pid_file)"
         return 1
       fi
       return 0 ;;
     stop)
-      if [[ -z "$pid" ]]; then echo "$name is not running"; rm -f "$pid_file"; return 0; fi
+      if [[ -z "$pid" ]]; then echo "$name is not running"; rm -f "$pid_file" "$port_file"; return 0; fi
       kill "$pid"
       for _ in $(seq 1 50); do kill -0 "$pid" 2>/dev/null || break; sleep 0.1; done
       kill -0 "$pid" 2>/dev/null && kill -9 "$pid"
-      rm -f "$pid_file"
+      rm -f "$pid_file" "$port_file"
       echo "stopped $name (pid $pid)"
       return 0 ;;
     restart)
@@ -107,15 +112,19 @@ gecko_main() {
         kill "$pid"
         for _ in $(seq 1 50); do kill -0 "$pid" 2>/dev/null || break; sleep 0.1; done
         kill -0 "$pid" 2>/dev/null && kill -9 "$pid"
-        rm -f "$pid_file"
+        rm -f "$pid_file" "$port_file"
         echo "stopped $name (pid $pid)"
         pid=""
       fi
-      for _ in $(seq 1 50); do _port_open "$port" || break; sleep 0.1; done ;;
+      for _ in $(seq 1 50); do _port_open "${running_port:-$port}" || break; sleep 0.1; done ;;
   esac
 
   if [[ -n "$pid" ]]; then
-    echo "$name already running (pid $pid). BiDi: $ws_url"
+    local actual_port="${running_port:-$port}"
+    echo "$name already running (pid $pid). BiDi: ws://127.0.0.1:$actual_port/session"
+    if [[ "$actual_port" != "$port" ]]; then
+      echo "Note: requested --port $port, but this instance is on port $actual_port. Use --restart --port $port to switch." >&2
+    fi
     return 0
   fi
   if _port_open "$port"; then
@@ -138,6 +147,7 @@ gecko_main() {
   nohup "$bin" "${args[@]}" ${passthrough[@]+"${passthrough[@]}"} >"$log_file" 2>&1 &
   pid=$!
   echo "$pid" >"$pid_file"
+  echo "$port" >"$port_file"
 
   for _ in $(seq 1 150); do
     if _port_open "$port"; then
@@ -150,7 +160,7 @@ gecko_main() {
     if ! kill -0 "$pid" 2>/dev/null; then
       echo "$name exited during startup. Last log lines:" >&2
       tail -n 20 "$log_file" >&2 || true
-      rm -f "$pid_file"
+      rm -f "$pid_file" "$port_file"
       return 1
     fi
     sleep 0.1

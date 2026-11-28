@@ -22,3 +22,10 @@ user_pref("toolkit.telemetry.reportingpolicy.firstRun", false);
 user_pref("browser.sessionstore.resume_from_crash", false);
 user_pref("browser.tabs.warnOnClose", false);
 user_pref("browser.warnOnQuit", false);
+
+// Don't steal window or tab focus when pages open new tabs (target="_blank", window.open),
+// and keep background automation tabs responsive instead of clamping timers to 1000 ms.
+user_pref("browser.tabs.loadInBackground", true);
+user_pref("browser.tabs.loadDivertedInBackground", true);
+user_pref("dom.disable_window_flip", true);
+user_pref("dom.min_background_timeout_value", 10);

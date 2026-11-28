@@ -35,8 +35,29 @@ class RuleTests(unittest.TestCase):
 
     def test_captcha(self):
         self.assertTrue(rx.judge(sig(captcha={"frames": 0, "widgets": 0, "phrase": "Just a moment..."})).captcha)
+        self.assertTrue(rx.judge(sig(text_len=300, captcha={"frames": 0, "widgets": 0, "phrase": "bot detection"})).captcha)
+        self.assertIsNone(rx.judge(sig(text_len=5000, captcha={"frames": 0, "widgets": 0, "phrase": "bot detection"})).captcha)
         self.assertTrue(rx.judge(sig(text_len=300, captcha={"frames": 1, "widgets": 0, "phrase": ""})).captcha)
         self.assertIsNone(rx.judge(sig(captcha={"frames": 1, "widgets": 0, "phrase": ""})).captcha)
+
+    def test_consent_frame_pattern_includes_quantcast(self):
+        import re
+        self.assertRegex("https://cmp.quantcast.com/v2", re.compile(rx.CONSENT_FRAME_PATTERN, re.I))
+
+    def test_reflex_runner_standalone_off_mode(self):
+        runner = rx.ReflexRunner(client=object(), settings=rx.ReflexSettings(mode=rx.OFF))
+        self.assertEqual(runner.check("ctx-1", "goto", True, deadline=999999.0), {})
+
+    def test_captcha_block_hint_guides_park_and_clarify(self):
+        class StubClient:
+            def call_function(self, ctx, fn, args, sandbox=None):
+                return sig(text_len=200, captcha={"frames": 0, "widgets": 0, "phrase": "Just a moment..."})
+
+        runner = rx.ReflexRunner(client=StubClient(), settings=rx.ReflexSettings(mode=rx.ON))
+        out = runner.check("ctx-1", "goto", True, deadline=999999.0)
+        self.assertEqual(out["blocked"]["kind"], "captcha")
+        self.assertIn("clarify", out["blocked"]["hint"])
+        self.assertIn("background tab", out["blocked"]["hint"])
 
     def test_loading_and_errors(self):
         self.assertTrue(rx.judge(sig(ready="loading")).loading)

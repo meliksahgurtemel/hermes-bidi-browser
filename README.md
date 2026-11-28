@@ -1,37 +1,44 @@
 # hermes-bidi-browser
 
 Drive **Zen, Firefox and LibreWolf** from [Hermes Agent](https://github.com/NousResearch/hermes-agent)
-over the W3C **WebDriver BiDi** standard, with local **reflexes** that handle the routine checks
-(cookie banners, spinners, bot walls) that otherwise cost the agent a full LLM turn.
+over the W3C **WebDriver BiDi** standard, with deterministic local **reflexes** that handle the
+routine chores (cookie banners, spinners, bot walls) that otherwise cost the agent a full LLM turn.
 
 Hermes's built-in `browser_exec` speaks Chrome DevTools Protocol, so it only drives Chromium. Firefox
-dropped CDP in version 129 and now speaks only BiDi. This plugin fills that gap.
+dropped CDP in version 129 and now speaks only BiDi. This plugin fills that gap with zero extra
+drivers to install.
 
 | | Chromium (Chrome, Brave) | Gecko (Zen, Firefox, LibreWolf) |
 |---|---|---|
 | Hermes `browser_exec` (CDP) | built in | not supported |
-| `bidi_exec` (this plugin) | experimental, needs chromedriver | built in, nothing to install |
+| `bidi_exec` (this plugin) | experimental, needs `chromedriver` | built in, nothing to install |
+
+> **Looking for the product story, tradeoffs, and A/B eval data?** Read [TEARDOWN.md](TEARDOWN.md)
+> (including why Chromium and a local 2B decision model were cut from v1, and what the live evals
+> revealed about where browser agents actually spend tokens).
 
 ## How it works
 
 ```mermaid
 flowchart LR
-    LLM["Hermes agent<br/>(frontier model)"] -- "bidi_exec(steps)" --> T[tools.py<br/>step runner]
-    T -- "W3C WebDriver BiDi<br/>ws://127.0.0.1:9222" --> B["Zen / Firefox / LibreWolf<br/>(dedicated profile)"]
-    T --> R[reflexes.py<br/>rules after each navigation]
-    T -- telemetry.jsonl --> E[evals/run_eval.py]
+    LLM["Hermes agent<br/>(frontier model)"] -- "bidi_exec(steps)" --> T["tools.py<br/>step runner"]
+    T --> S["session.py<br/>Gecko session & tab lifecycle"]
+    S -- "W3C WebDriver BiDi<br/>ws://127.0.0.1:9222" --> B["Zen / Firefox / LibreWolf<br/>(dedicated profile)"]
+    T --> R["reflexes.py<br/>rules & telemetry"]
+    R -- telemetry.jsonl --> E["evals/run_eval.py"]
 ```
 
 - **One batched tool.** The model sends a list of steps (`goto`, `fill`, `click`, `page_text`, ...)
   and gets every result back in one call, so a search-and-read task is one turn instead of four.
   Steps are JSON, not code: nothing the model sends is executed in the Hermes process.
-- **Reflexes.** After each navigation the tool checks the page itself:
-  - **Cookie banner:** rejected (or closed); never accepted unless you set `cookie_policy: accept`.
+- **Deterministic reflexes.** After each navigation the tool checks the page locally:
+  - **Cookie banner:** rejected (or closed), never accepted unless you set `cookie_policy: accept`.
   - **Still loading:** waits and re-checks (up to 8 s) instead of handing back a spinner.
   - **CAPTCHA, bot wall or error page:** stops the batch and says so plainly.
-- **Deterministic rules, no model to install.** 15 consent platforms, generic, shadow-DOM and
-  iframe banners, CAPTCHA widgets, HTTP status and spinners. When the rules can't tell, the reflex
-  does nothing and the agent sees the page as it is.
+- **Zero extra models or drivers.** 15 consent platforms, generic, shadow-DOM and nested-iframe
+  banners, CAPTCHA widgets, HTTP status and spinners. When the rules can't tell, the reflex does
+  nothing and the agent sees the page as it is.
+- **Single runtime dependency:** `websockets`. Everything else is Python stdlib.
 
 ## Quickstart (2 minutes)
 
@@ -74,29 +81,30 @@ The bundled skill `bidi-browser:bidi-browser` teaches the agent batching and rec
 Set with `hermes config set plugins.entries.bidi-browser.settings.<key> <value>`, or in the Desktop
 app's plugin settings.
 
-| Key | Default | |
+| Key | Default | Description |
 |---|---|---|
 | `reflexes` | `on` | `on` or `off` |
 | `cookie_policy` | `reject` | `reject` (reject or close, never accept), `accept`, `off` |
 | `loading_wait_s` | `8` | longest wait for a loading page |
 | `connection_mode` | `direct` | `direct` (Gecko BiDi socket) or `webdriver` (experimental: any WebDriver BiDi server) |
-| `ws_url` | `ws://127.0.0.1:9222/session` | Gecko's BiDi socket; use `127.0.0.1`, not `localhost` |
+| `ws_url` | `ws://127.0.0.1:9222/session` | Gecko's BiDi socket (use `127.0.0.1`, not `localhost`) |
 | `webdriver_url` | `http://127.0.0.1:4444` | for `webdriver` mode |
 | `idle_release_s` | `300` | release the browser after this many idle seconds |
+| `focus_tabs` | `false` | bring the browser window and tab to the front on `new_tab` / `switch_tab` |
 
 ## Things worth knowing
 
 - **One automation session per Gecko browser.** Gecko allows one BiDi session at a time and never
   drops it on its own, and Hermes's gateway exits without running cleanup. The plugin therefore
   gives the browser back at the end of every conversation turn (and after 5 idle minutes). If a
-  Hermes process is killed mid-step, `bidi_status` reports `locked: true`; run the launcher with
+  Hermes process is killed mid-step, `bidi_status` reports `locked: true`. Run the launcher with
   `--restart` (this closes the automation window's tabs).
 - **Tab and element ids change between turns.** Gecko issues new ids per session. The plugin keeps
-  the current tab by position and URL; element numbers are re-listed each turn.
-- **Dialogs stay open.** Gecko would silently dismiss `alert`/`confirm`; the plugin leaves them open,
+  the current tab by position and URL, and element numbers are re-listed each turn.
+- **Dialogs stay open.** Gecko would silently dismiss `alert`/`confirm`. The plugin leaves them open,
   reports them, and the agent answers with the `dialog` step.
-- **Chromium:** `webdriver` mode can drive Chrome or Brave through a matching chromedriver, but it is
-  untested and unsupported; use Hermes's own `browser_exec` for Chromium.
+- **Chromium:** `webdriver` mode can drive Chrome or Brave through a matching `chromedriver`, but it
+  is untested and unsupported. Use Hermes's own `browser_exec` for Chromium.
 
 ## Disclosure
 
@@ -106,63 +114,55 @@ app's plugin settings.
   plugin never starts processes itself.
 - **Data written:** under `~/.hermes/plugin-data/bidi-browser/`: the automation browser profiles,
   launcher logs, screenshots taken by the `screenshot` step, and `telemetry.jsonl` (per reflex check:
-  host name, rule verdicts, timings, button pressed; no page text).
-  Nothing is sent anywhere.
+  host name, rule verdicts, timings, button pressed, and no page text). Nothing is sent anywhere.
 - **Credentials:** none. The automation profile has no saved logins unless you sign in there.
   Password field values are never echoed back to the model.
-- **URL policy:** only `http`, `https` and `data` URLs; cloud metadata and link-local addresses are blocked.
+- **URL policy:** only `http`, `https` and `data` URLs. Cloud metadata, link-local, and unspecified
+  addresses are blocked.
 
 ## Evaluation
 
-`evals/run_eval.py` runs ten tasks (`evals/tasks.json`) through real Hermes chats with the reflexes
-`off` and `on`: five on a local fixture site (consent walls, slow apps, a control page) and five
-read-only tasks on real sites (Amazon, Google Flights, Booking, Allrecipes, the Guardian). It reports
-success, LLM calls, wall time, tokens and the reflex work done locally. See `TEARDOWN.md`.
+`evals/run_eval.py` runs ten tasks (`evals/tasks.json`) through real Hermes chats with reflexes
+`off` and `on` (clearing cookies between chats via BiDi `storage.deleteCookies` by default): five on
+a local fixture site (consent walls, slow apps, control page) and five read-only tasks on real sites
+(Amazon, Google Flights, Booking, Allrecipes, the Guardian).
+
+- **Fixture suite (10 chats/arm):** `reflexes: on` cut LLM calls by **-13%** and prompt tokens by
+  **-15%** with 10/10 success and zero overhead on the clean Wikipedia control.
+- **Live suite takeaway:** complex multi-step flows (Google Flights 13–24 calls, Booking 7–11 calls)
+  spend most of their turns on UI widgets (date pickers, autocomplete), not chores.
+
+See [TEARDOWN.md](TEARDOWN.md) and [evals/benchmark.md](evals/benchmark.md) for the full analysis
+and per-task numbers.
 
 ```bash
 python evals/run_eval.py --runs 2
 ```
 
-## Roadmap: a local decision model
+## Roadmap: a decider-first loop
 
-A local "System 1" decision model (Liquid d1-2B via llama.cpp) was built and measured on the
-`experiment/decider` branch. As a classifier for the reflexes it was accurate (14/15 on labelled
-pages) but rarely changed an outcome (2 of 19 calls in the eval), while adding a 1.1 GB model, a
-background server and six settings, so it was left out. The promising direction is a
-*decider-first* loop, where the decision model picks each click and the LLM only writes text, as in
-Browser Use's [jev-ultrafast](https://github.com/browser-use/jev-ultrafast).
+A local decision model (`Liquid d1-2B` via `llama.cpp`) was built and measured on the
+`experiment/decider` branch as a reflex fallback classifier. It was accurate on labelled pages
+(14/15) but rarely changed an outcome (2 of 19 calls) while adding a 1.1 GB model and background
+server, so it was left out of `main`.
+
+The promising direction is a **decider-first loop**, where a stronger hosted decision model (e.g.,
+larger Liquid `d1` / `jev` via OpenRouter, avoiding local model setup) picks clicks and handles
+grounding while the frontier LLM only plans and writes text, as in Browser Use's
+[jev-ultrafast](https://github.com/browser-use/jev-ultrafast).
 
 ## Development
 
 ```bash
-python -m unittest discover -s tests                     # offline tests
+python -m unittest discover -s tests                     # offline tests (47 tests, no browser needed)
+bash -n launchers/*.sh                                   # launcher syntax check
 ./launchers/launch_zen.sh --headless
 BIDI_LIVE=1 python -m unittest tests.test_live_zen tests.test_live_reflexes   # live, against Zen
 hermes plugins doctor . --ci && hermes plugins validate .
 ```
 
-`hermes plugins validate .` at the current commit:
-
-```
-✓ manifest — plugin.yaml parses
-✓ manifest fields — name, version, description present
-✓ requires_hermes — spec '>=0.21.5' parses
-✓ config schema — shape valid
-✓ requires_env — all entries UPPER_SNAKE
-✓ oauth — not declared
-✓ loadable — entry: __init__.py
-✓ python dependencies — 1 requirements from manifest
-✓ capability probe — register() ran in isolation
-✓ declared tools — matches registrations
-✓ declared hooks — matches registrations
-✓ declared middleware — matches registrations
-✓ built-in tool collisions — no collisions
-✓ security scan — safe
-✓ no core override — no runtime rebinds of Hermes core
-◆ Isolation — runs in the plugin host (plugins.isolation: host)
-
-Validation passed.
-```
+`hermes plugins validate .` passes all checks (manifest, schema, isolated capability probe, tool/hook
+registration parity, security scan, no core overrides).
 
 ## License
 

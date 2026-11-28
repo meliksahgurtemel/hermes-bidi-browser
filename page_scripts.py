@@ -27,25 +27,37 @@ _INTERACTIVE_SELECTOR = ",".join([
     '[contenteditable=""]', "[contenteditable=true]", "[onclick]",
 ])
 
-INTERACTIVE_ELEMENTS = r"""
-(maxItems, filter) => {
-  const SEL = '__SEL__';
-  const found = [];
-  const seen = new Set();
-  const walk = (root) => {
-    for (const el of root.querySelectorAll(SEL)) {
-      if (!seen.has(el)) { seen.add(el); found.push(el); }
-    }
-    for (const host of root.querySelectorAll('*')) {
-      if (host.shadowRoot) walk(host.shadowRoot);
-    }
-  };
-  walk(document);
-
+_DOM_HELPERS = r"""
   const squash = (s, n) => {
     s = String(s || '').replace(/\s+/g, ' ').trim();
     return s.length > n ? s.slice(0, n - 1) + '…' : s;
   };
+  const isVisible = (el) => {
+    const r = el.getBoundingClientRect();
+    if (r.width < 1 || r.height < 1) return false;
+    const cs = getComputedStyle(el);
+    return cs.visibility !== 'hidden' && cs.display !== 'none' && Number(cs.opacity) !== 0;
+  };
+  const walkRoots = (root, visit) => {
+    visit(root);
+    for (const host of root.querySelectorAll('*')) {
+      if (host.shadowRoot) walkRoots(host.shadowRoot, visit);
+    }
+  };
+"""
+
+INTERACTIVE_ELEMENTS = r"""
+(maxItems, filter) => {
+  const SEL = '__SEL__';
+__HELPERS__
+  const found = [];
+  const seen = new Set();
+  walkRoots(document, (root) => {
+    for (const el of root.querySelectorAll(SEL)) {
+      if (!seen.has(el)) { seen.add(el); found.push(el); }
+    }
+  });
+
   const roleOf = (el) => {
     const explicit = el.getAttribute('role');
     if (explicit) return explicit.split(' ')[0];
@@ -69,7 +81,9 @@ INTERACTIVE_ELEMENTS = r"""
     if (aria && aria.trim()) return aria;
     const by = el.getAttribute('aria-labelledby');
     if (by) {
-      const t = by.split(/\s+/).map((id) => (document.getElementById(id) || {}).innerText || '').join(' ').trim();
+      const root = el.getRootNode ? el.getRootNode() : document;
+      const byId = (id) => (root && root.getElementById && root.getElementById(id)) || document.getElementById(id) || {};
+      const t = by.split(/\s+/).map((id) => byId(id).innerText || '').join(' ').trim();
       if (t) return t;
     }
     if (el.labels && el.labels.length) {
@@ -87,10 +101,8 @@ INTERACTIVE_ELEMENTS = r"""
   const vh = innerHeight, vw = innerWidth;
   const rows = [];
   for (const el of found) {
+    if (!isVisible(el)) continue;
     const r = el.getBoundingClientRect();
-    if (r.width < 1 || r.height < 1) continue;
-    const cs = getComputedStyle(el);
-    if (cs.visibility === 'hidden' || cs.display === 'none' || Number(cs.opacity) === 0) continue;
     const inView = r.bottom > 0 && r.right > 0 && r.top < vh && r.left < vw;
     rows.push({ el, r, inView });
   }
@@ -134,7 +146,7 @@ INTERACTIVE_ELEMENTS = r"""
   }
   return { items, nodes, total: rows.length };
 }
-""".replace("__SEL__", _INTERACTIVE_SELECTOR)
+""".replace("__SEL__", _INTERACTIVE_SELECTOR).replace("__HELPERS__", _DOM_HELPERS)
 
 # "text:" targets. Gecko does not implement BiDi's innerText locator yet, so match here:
 # interactive elements first (exact label, then partial), else the deepest visible element
@@ -142,49 +154,56 @@ INTERACTIVE_ELEMENTS = r"""
 FIND_BY_TEXT = r"""
 (needle) => {
   const SEL = '__SEL__';
+__HELPERS__
   const want = String(needle).replace(/\s+/g, ' ').trim().toLowerCase();
   const all = [];
-  const walk = (root) => {
-    for (const el of root.querySelectorAll('*')) { all.push(el); if (el.shadowRoot) walk(el.shadowRoot); }
-  };
-  walk(document);
-  const visible = (el) => {
-    const r = el.getBoundingClientRect();
-    if (r.width < 1 || r.height < 1) return false;
-    const cs = getComputedStyle(el);
-    return cs.visibility !== 'hidden' && cs.display !== 'none';
-  };
+  walkRoots(document, (root) => {
+    for (const el of root.querySelectorAll('*')) all.push(el);
+  });
   const label = (el) => (el.getAttribute('aria-label') || el.innerText || el.value
     || el.getAttribute('placeholder') || el.getAttribute('title') || '').replace(/\s+/g, ' ').trim().toLowerCase();
-  const interactive = all.filter((el) => el.matches(SEL) && visible(el));
+  const interactive = all.filter((el) => el.matches(SEL) && isVisible(el));
   for (const match of [(t) => t === want, (t) => t.includes(want)]) {
     const hit = interactive.find((el) => match(label(el)));
     if (hit) return hit;
   }
   let best = null;
   for (const el of all) {
-    if (!(el.innerText || '').toLowerCase().includes(want) || !visible(el)) continue;
+    if (!(el.innerText || '').toLowerCase().includes(want) || !isVisible(el)) continue;
     if (!best || best.contains(el)) best = el;
   }
   return best;
 }
-""".replace("__SEL__", _INTERACTIVE_SELECTOR)
+""".replace("__SEL__", _INTERACTIVE_SELECTOR).replace("__HELPERS__", _DOM_HELPERS)
 
 PREPARE_FILL = r"""
-(el) => {
+(el, clearOnly) => {
   el.scrollIntoView({ block: 'center', inline: 'center' });
   if (el.tagName === 'SELECT') return 'select';
+  const NON_TEXT = new Set(['checkbox', 'radio', 'button', 'submit', 'reset', 'image', 'file', 'range', 'color', 'hidden']);
+  if (el.tagName === 'INPUT' && NON_TEXT.has((el.getAttribute('type') || 'text').toLowerCase())) {
+    return 'not-editable';
+  }
   el.focus();
   if (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA') {
     // Native setter + input event so framework-controlled inputs (React, Vue) see the clear.
-    el.value = '';
+    const proto = el.tagName === 'TEXTAREA' ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+    const setter = Object.getOwnPropertyDescriptor(proto, 'value')?.set;
+    if (setter) setter.call(el, '');
+    else el.value = '';
     el.dispatchEvent(new Event('input', { bubbles: true }));
+    if (clearOnly) el.dispatchEvent(new Event('change', { bubbles: true }));
   } else if (el.isContentEditable) {
-    const range = document.createRange();
-    range.selectNodeContents(el);
-    const sel = getSelection();
-    sel.removeAllRanges();
-    sel.addRange(range);
+    if (clearOnly) {
+      el.textContent = '';
+      el.dispatchEvent(new Event('input', { bubbles: true }));
+    } else {
+      const range = document.createRange();
+      range.selectNodeContents(el);
+      const sel = getSelection();
+      sel.removeAllRanges();
+      sel.addRange(range);
+    }
   } else {
     return 'not-editable';
   }
