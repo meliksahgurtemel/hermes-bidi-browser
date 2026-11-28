@@ -26,7 +26,11 @@ BIDI_EXEC = {
         "Targets: an element number, or a string: \"css:#id\", \"text:Sign in\", "
         "\"role:button:Sign in\", \"xpath://a\" (a bare string is a CSS selector). Element numbers go "
         "stale after navigation; call interactive_elements again. Prefer page_text and "
-        "interactive_elements over screenshot. Load the bidi-browser:bidi-browser skill for recipes."
+        "interactive_elements over screenshot.\n\n"
+        "After navigations the tool clears cookie banners (reject first) and waits out loading pages "
+        "itself; a step may report cookie_banner, waited_ms or still_loading. If a result has "
+        "\"blocked\" (CAPTCHA or error page), the batch stopped there: tell the user instead of retrying. "
+        "Load the bidi-browser:bidi-browser skill for recipes."
     ),
     "parameters": {
         "type": "object",

@@ -109,6 +109,9 @@ class IdleReleaseTests(unittest.TestCase):
             def close(self):
                 self.connected = False
 
+            def get_tree(self, max_depth=0):
+                return [{"context": "ctx-1", "url": "https://a.example/"}]
+
         session = tools.BrowserSession(idle_release=lambda: 0)
         session.client = FakeClient()
         session.current = "ctx-1"
@@ -132,8 +135,9 @@ class IdleReleaseTests(unittest.TestCase):
             t.join()
             tools.on_session_end(session_id="s", completed=True)
             self.assertIsNone(session.client)
-            self.assertEqual(session.current, "ctx-1")
-            self.assertEqual(session.elements["ctx-1"], ["node-1"])
+            # Gecko re-issues ids per session: element refs are dropped, the tab is kept as a hint.
+            self.assertEqual(session.elements, {})
+            self.assertEqual(session._tab_hint, (0, "https://a.example/"))
         finally:
             tools._session = None  # don't let set_session reset a fake
 

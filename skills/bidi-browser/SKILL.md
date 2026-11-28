@@ -69,6 +69,18 @@ they are cleared. If a step says an element is gone, run `interactive_elements` 
 ```
 Then use `{"switch_tab": 1}` to go back.
 
+## What the tool already handles
+
+After every navigation, `bidi_exec` checks the page before answering, so you don't have to:
+
+- `"cookie_banner": "dismissed: reject \"Reject all\""` means a consent banner was rejected for you.
+  `"left open: ..."` means it only offers "accept" (or nothing recognisable). Leave it unless the
+  task needs it gone; accepting cookies is the user's choice.
+- `"waited_ms": 1800` means the page was still loading and the tool waited. `"still_loading": true`
+  means it gave up waiting. Use `wait_for` if you know what you're waiting for.
+- `"blocked": {"kind": "captcha" | "error", ...}` means the batch stopped there. A CAPTCHA needs the
+  user; an error page (404, 403, 5xx) means the URL is wrong or unavailable. Don't retry blindly.
+
 ## Rules
 
 - The browser is a separate automation profile, not the user's everyday browser. It has no saved

@@ -18,15 +18,20 @@ import re
 import threading
 import time
 import urllib.parse
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Optional
 
 try:  # loaded by Hermes as a package
     from . import bidi_client as bc
+    from . import decider as dm
     from . import page_scripts as js
+    from . import reflexes as rx
 except ImportError:  # imported directly (tests, scripts)
     import bidi_client as bc  # type: ignore[no-redef]
+    import decider as dm  # type: ignore[no-redef]
     import page_scripts as js  # type: ignore[no-redef]
+    import reflexes as rx  # type: ignore[no-redef]
 
 logger = logging.getLogger(__name__)
 
@@ -104,6 +109,54 @@ def connection_config() -> bc.ConnectionConfig:
     return cfg
 
 
+@dataclass
+class ReflexSettings:
+    mode: str = rx.RULES
+    cookie_policy: str = "reject"     # reject | accept | off
+    loading_wait_s: float = 8.0
+    decider_images: bool = False
+    decider: Optional[dm.Decider] = None
+
+
+_deciders: dict = {}
+_deciders_lock = threading.Lock()
+
+
+def reflex_settings() -> ReflexSettings:
+    """Read per call so `hermes config set` changes apply without a restart."""
+    def get(key, default):
+        try:
+            value = _config_reader(key, default)
+        except Exception:
+            return default
+        return default if value is None else value
+
+    s = ReflexSettings()
+    mode = str(get("reflexes", rx.RULES)).strip().lower()
+    s.mode = mode if mode in rx.MODES else rx.RULES
+    policy = str(get("cookie_policy", "reject")).strip().lower()
+    s.cookie_policy = policy if policy in ("reject", "accept", "off") else "reject"
+    s.loading_wait_s = float(_bounded_int(get("loading_wait_s", 8), 8, 0, 60))
+    s.decider_images = dm._truthy(get("decider_images", False))
+    if s.mode == rx.DECIDER:
+        cfg = dm.DeciderConfig.from_mapping({
+            "enabled": True, "backend": get("decider_backend", dm.LLAMA), "url": get("decider_url", ""),
+            "model": get("decider_model", ""), "keep_alive": get("decider_keep_alive", "10m"),
+            "timeout_s": get("decider_timeout_s", 2.0)})
+        key = (cfg.backend, cfg.endpoint, cfg.model, cfg.keep_alive, cfg.timeout_s)
+        with _deciders_lock:  # one instance per config, so the failure backoff persists across calls
+            s.decider = _deciders.setdefault(key, dm.Decider(cfg))
+    return s
+
+
+def _telemetry() -> rx.Telemetry:
+    try:
+        from plugins.plugin_storage import plugin_data_dir
+        return rx.Telemetry(plugin_data_dir(PLUGIN_NAME) / "telemetry.jsonl")
+    except Exception:
+        return rx.Telemetry(None)
+
+
 def idle_release_seconds() -> float:
     try:
         value = float(_config_reader("idle_release_s", DEFAULT_IDLE_RELEASE_S))
@@ -147,14 +200,13 @@ class BrowserSession:
         self.elements: dict[str, list[str]] = {}       # context -> sharedIds, element #1 is [0]
         self.element_labels: dict[str, list[str]] = {}
         self.prompts: dict[str, dict] = {}              # context -> open user prompt
+        # Gecko issues new browsing-context ids and element references in every BiDi session, so
+        # across a release the current tab is remembered by position and URL instead.
+        self._tab_hint: Optional[tuple[int, str]] = None
 
     def ensure(self) -> bc.BiDiClient:
         if self.client is not None and self.client.connected:
             return self.client
-        # Reconnect but keep the tab and element state: context ids and element references belong
-        # to the browser, not to the BiDi session, so they survive a release. If they went stale
-        # meanwhile, the step reports it ("run interactive_elements again") or falls back to
-        # another tab.
         self.detach()
         client = bc.BiDiClient(self._config_factory())
         client.connect()
@@ -164,16 +216,49 @@ class BrowserSession:
         except bc.BiDiError as exc:  # older engines may lack an event; navigation waits degrade
             logger.debug("BiDi subscribe failed: %s", exc)
         self.client = client
+        self._restore_tab()
         return client
 
+    def _restore_tab(self) -> None:
+        """Map the remembered (position, URL) of the current tab onto the new session's ids."""
+        hint, self._tab_hint = self._tab_hint, None
+        self.current = None
+        self.elements.clear()          # element references from the old session are void
+        self.element_labels.clear()
+        if not hint:
+            return
+        index, url = hint
+        try:
+            tree = self.client.get_tree(max_depth=0)
+        except bc.BiDiError:
+            return
+        if index < len(tree) and tree[index].get("url") == url:
+            self.current = tree[index]["context"]
+            return
+        same_url = [t["context"] for t in tree if t.get("url") == url]
+        if len(same_url) == 1:
+            self.current = same_url[0]
+
     def detach(self) -> None:
-        """End the BiDi session but remember the current tab and element numbers."""
+        """End the BiDi session; remember which tab was current (by position and URL)."""
         if self._idle_timer is not None and self._idle_timer is not threading.current_thread():
             self._idle_timer.cancel()
         self._idle_timer = None
         if self.client is not None:
+            if self.client.connected and self.current:
+                try:
+                    tree = self.client.get_tree(max_depth=0)
+                    ids = [t["context"] for t in tree]
+                    if self.current in ids:
+                        i = ids.index(self.current)
+                        self._tab_hint = (i, tree[i].get("url", ""))
+                except bc.BiDiError:
+                    pass
             self.client.close()
         self.client = None
+        self.current = None
+        self.elements.clear()
+        self.element_labels.clear()
         self.prompts.clear()
 
     def release(self, wait_s: float = 2.0) -> bool:
@@ -217,6 +302,7 @@ class BrowserSession:
     def reset(self) -> None:
         """Detach and forget all tab and element state."""
         self.detach()
+        self._tab_hint = None
         self.current = None
         self.elements.clear()
         self.element_labels.clear()
@@ -369,11 +455,175 @@ def _normalize_step(raw: Any) -> tuple[str, dict]:
 class _Run:
     """State for one bidi_exec call."""
 
-    def __init__(self, session: BrowserSession, deadline: float):
+    def __init__(self, session: BrowserSession, deadline: float,
+                 settings: Optional[ReflexSettings] = None, telemetry: Optional[rx.Telemetry] = None,
+                 hermes_session: str = ""):
         self.session = session
         self.client = session.ensure()
         self.deadline = deadline
         self.images: list[str] = []
+        self.settings = settings or ReflexSettings(mode=rx.OFF)
+        self.telemetry = telemetry or rx.Telemetry(None)
+        self.hermes_session = hermes_session
+        self.step_index = 0
+        self.reflex_totals = {"checks": 0, "decider_calls": 0, "decider_ms": 0.0, "dismissed": 0,
+                              "waited_ms": 0, "blocked": 0}
+
+    # reflexes --------------------------------------------------------------
+
+    def reflex(self, trigger: str, navigated: bool) -> dict:
+        """Run the post-action checks. Returns extra step fields, only for things that happened."""
+        s = self.settings
+        if s.mode == rx.OFF:
+            return {}
+        started = rx.now_ms()
+        ctx = self.ctx
+        record: dict = {"kind": "check", "ts": round(time.time(), 3), "session": self.hermes_session, "step": self.step_index,
+                        "trigger": trigger, "navigated": navigated, "mode": s.mode, "decider": []}
+        sig = self._signals(ctx)
+        if sig is None:
+            return {}
+        record["host"] = rx.host(sig.get("url"))
+        verdict = self._judge(sig, navigated, record)
+        record["rules"] = rx.judge(sig).as_dict()
+        out: dict = {}
+
+        if navigated and verdict.cookie and s.cookie_policy != "off":
+            out["cookie_banner"] = self._dismiss(ctx, record)
+            if out["cookie_banner"].startswith("dismissed"):
+                time.sleep(min(0.3, self.remaining()))
+                sig = self._signals(ctx) or sig
+                verdict = self._judge(sig, navigated, record)
+                if verdict.cookie:
+                    out["cookie_banner"] += " (still visible)"
+
+        waited = 0.0
+        last_decider = time.monotonic()
+        while verdict.loading and waited < s.loading_wait_s and self.deadline - time.monotonic() > 1.0:
+            time.sleep(rx.POLL_S)
+            waited += rx.POLL_S
+            sig = self._signals(ctx) or sig
+            fresh = rx.judge(sig)
+            if not navigated:
+                fresh.cookie = False
+            if fresh.loading is None:
+                calls = len(record["decider"])
+                if (s.mode == rx.DECIDER and calls < rx.MAX_DECIDER_CALLS_PER_CHECK
+                        and time.monotonic() - last_decider >= 1.5):
+                    last_decider = time.monotonic()
+                    fresh = rx.merge(fresh, self._decide(sig, record))
+                else:
+                    fresh.loading = True  # still unsure: keep waiting until the rules see content
+                    fresh = rx.merge(fresh, None)
+            else:
+                fresh = rx.merge(fresh, None)
+            verdict = fresh
+        if waited:
+            out["waited_ms"] = int(waited * 1000)
+        if verdict.loading:
+            out["still_loading"] = True
+
+        if verdict.captcha:
+            out["blocked"] = {"kind": "captcha", "detail": verdict.detail.get("captcha", ""),
+                              "hint": "Ask the user to solve it in the browser window, then continue."}
+        elif verdict.error:
+            out["blocked"] = {"kind": "error", "detail": verdict.detail.get("error", "")}
+
+        decider_ms = sum(c.get("ms", 0) for c in record["decider"])
+        if any(c.get("ok") for c in record["decider"]):
+            out["decider_ms"] = round(decider_ms)
+        record.update({"final": verdict.as_dict(), "result": out, "total_ms": round(rx.now_ms() - started, 1)})
+        self.telemetry.write(record)
+        t = self.reflex_totals
+        t["checks"] += 1
+        t["decider_calls"] += len(record["decider"])
+        t["decider_ms"] += decider_ms
+        t["waited_ms"] += int(waited * 1000)
+        t["dismissed"] += int(str(out.get("cookie_banner", "")).startswith("dismissed"))
+        t["blocked"] += int("blocked" in out)
+        return out
+
+    def _signals(self, ctx: str) -> Optional[dict]:
+        try:
+            sig = self.call(rx.PAGE_SIGNALS, ctx=ctx)
+            return sig if isinstance(sig, dict) else None
+        except bc.BiDiError as exc:  # page mid-navigation or a dialog open: skip the reflex
+            logger.debug("reflex signals failed: %s", exc)
+            return None
+
+    def _judge(self, sig: dict, navigated: bool, record: dict) -> "rx.Verdict":
+        verdict = rx.judge(sig)
+        if not navigated:
+            verdict.cookie = False  # banners are handled after navigations only
+        if verdict.unsure and self.settings.mode == rx.DECIDER:
+            return rx.merge(verdict, self._decide(sig, record))
+        return rx.merge(verdict, None)
+
+    def _decide(self, sig: dict, record: dict) -> Optional[dm.Decision]:
+        decider = self.settings.decider
+        if decider is None or not decider.available:
+            record["decider"].append({"ok": False, "ms": 0, "error": "unavailable"})
+            return None
+        images = None
+        if self.settings.decider_images:
+            try:
+                images = [self.client.send("browsingContext.captureScreenshot", {
+                    "context": self.ctx, "format": {"type": "image/jpeg", "quality": 0.5}})["data"]]
+            except bc.BiDiError:
+                images = None
+        decision = decider.decide(rx.decider_state(sig), rx.questions_for(rx.judge(sig)), images)
+        entry = {"ok": decision.ok, "ms": decision.ms}
+        if decision.ok:
+            if "cookie_banner" in decision.answers:
+                entry["p_cookie"] = round(decision.p("cookie_banner"), 3)
+            if "captcha" in decision.answers:
+                entry["p_captcha"] = round(decision.p("captcha"), 3)
+            if "page_state" in decision.answers:
+                label, p = decision.choice("page_state")
+                entry["page_state"] = [label, round(p, 3)]
+            entry["input_tokens"] = decision.input_tokens
+        else:
+            entry["error"] = decision.error
+        record["decider"].append(entry)
+        return decision
+
+    def _dismiss(self, ctx: str, record: dict) -> str:
+        """Click the banner's reject (or, if allowed, accept) button, in the page or a consent iframe."""
+        policy = self.settings.cookie_policy
+        targets = [ctx]
+        try:  # consent platforms that render inside an iframe (Sourcepoint, TrustArc...)
+            for frame in (self.client.get_tree(max_depth=None, root=ctx) or [{}])[0].get("children") or []:
+                if re.search(r"sp_message|privacy-mgmt|consent|cmp|truste|trustarc|cookielaw",
+                             frame.get("url", ""), re.I):
+                    targets.append(frame["context"])
+        except bc.BiDiError:
+            pass
+        available: set = set()
+        for target in targets:
+            try:
+                hit = self.client.call_function(target, rx.FIND_CONSENT_BUTTON, [policy], sandbox=SANDBOX)
+            except bc.BiDiError:
+                continue
+            node = (hit or {}).get("node")
+            if not node or not node.get("sharedId"):
+                available.update((hit or {}).get("available") or [])
+                continue
+            try:
+                self.client.click_node(target, node["sharedId"])
+            except bc.BiDiError:
+                try:
+                    self.call(js.JS_CLICK, bc.node_ref(node["sharedId"]), ctx=target, user_activation=True)
+                except bc.BiDiError as exc:
+                    record["dismiss"] = f"click failed: {exc}"
+                    return "found but could not click it"
+            record["dismiss"] = {"kind": hit.get("kind"), "label": hit.get("label"), "src": hit.get("src"),
+                                 "frame": target != ctx}
+            return f"dismissed: {hit.get('kind')} \"{hit.get('label')}\""
+        if "accept" in available and policy == "reject":
+            record["dismiss"] = "accept-only"
+            return "left open: it only offers accept (cookie_policy is reject); ask the user or click it yourself"
+        record["dismiss"] = "no button"
+        return "left open: no reject or close button found"
 
     @property
     def ctx(self) -> str:
@@ -472,14 +722,16 @@ class _Run:
             nav = self.client.navigate(ctx, url, wait=p.get("wait", "complete"),
                                        timeout=self.remaining(LOAD_WAIT_MAX_S * 3))
         except bc.BiDiTimeout:
-            return {**self.page_info(), "still_loading": True}
+            return {**self.page_info(), "still_loading": True, **self.reflex("goto", True)}
         except bc.BiDiError as exc:
+            if exc.error == "no such frame":
+                raise  # the tab vanished: _with_reconnect falls back to another tab and retries
             raise StepError(f"could not load {url}: {exc.message or exc.error}") from exc
-        out = {"url": short_url(nav.get("url", url)), "title": self.page_info().get("title")}
         prompt = self.session.prompts.get(ctx)
         if prompt:
-            out["dialog"] = prompt
-        return out
+            return {"url": short_url(nav.get("url", url)), "dialog": prompt}
+        extra = self.reflex("goto", True)
+        return {"url": short_url(nav.get("url", url)), "title": self.page_info().get("title"), **extra}
 
     def do_page_text(self, p: dict) -> dict:
         limit = _bounded_int(p.get("max_chars"), PAGE_TEXT_DEFAULT, 200, PAGE_TEXT_MAX)
@@ -514,7 +766,9 @@ class _Run:
             # Covered, off-screen or zero-size targets: fall back to a DOM click.
             self.call(js.JS_CLICK, bc.node_ref(shared_id), user_activation=True)
             method = "dom"
-        return {"clicked": label, "method": method, **self.settle(since), **self.page_info()}
+        settled = self.settle(since)
+        extra = {} if settled.get("dialog") else self.reflex("click", bool(settled.get("navigated")))
+        return {"clicked": label, "method": method, **settled, **extra, **self.page_info()}
 
     def do_fill(self, p: dict) -> dict:
         if "text" not in p:
@@ -534,7 +788,10 @@ class _Run:
         if p.get("submit"):
             since = time.monotonic()
             self.client.type_text(self.ctx, "\n")
-            out.update(self.settle(since))
+            settled = self.settle(since)
+            out.update(settled)
+            if not settled.get("dialog"):
+                out.update(self.reflex("submit", bool(settled.get("navigated"))))
             out.update(self.page_info())
         return out
 
@@ -563,7 +820,9 @@ class _Run:
         actions += [{"type": "keyUp", "value": c} for c in reversed(codes)]
         since = time.monotonic()
         self.client.perform_actions(self.ctx, [{"type": "key", "id": "keyboard", "actions": actions}])
-        return {"pressed": combo, **self.settle(since)}
+        settled = self.settle(since)
+        extra = {} if settled.get("dialog") else self.reflex("press", bool(settled.get("navigated")))
+        return {"pressed": combo, **settled, **extra}
 
     def do_scroll(self, p: dict) -> dict:
         direction = str(p.get("direction") or "down").lower()
@@ -664,14 +923,16 @@ class _Run:
             self.client.send("browsingContext.traverseHistory", {"context": self.ctx, "delta": -1})
         except bc.BiDiError as exc:
             raise StepError(f"cannot go back: {exc.message or exc.error}") from exc
-        return {**self.settle(since), **self.page_info()}
+        settled = self.settle(since)
+        extra = {} if settled.get("dialog") else self.reflex("back", True)
+        return {**settled, **extra, **self.page_info()}
 
     def do_reload(self, p: dict) -> dict:
         try:
             self.client.reload(self.ctx)
         except bc.BiDiTimeout:
-            return {"still_loading": True}
-        return self.page_info()
+            return {"still_loading": True, **self.reflex("reload", True)}
+        return {**self.reflex("reload", True), **self.page_info()}
 
     def do_dialog(self, p: dict) -> dict:
         ctx = self.ctx
@@ -692,13 +953,17 @@ ACTIONS = {
 }
 
 
-def run_steps(session: BrowserSession, steps: list, timeout_s: float) -> dict:
+def run_steps(session: BrowserSession, steps: list, timeout_s: float,
+              settings: Optional[ReflexSettings] = None, telemetry: Optional[rx.Telemetry] = None,
+              hermes_session: str = "") -> dict:
     started = time.monotonic()
-    run = _Run(session, started + timeout_s)
+    run = _Run(session, started + timeout_s, settings, telemetry, hermes_session)
     results: list[dict] = []
     ok = True
+    blocked = None
     for index, raw in enumerate(steps):
         step_start = time.monotonic()
+        run.step_index = index + 1
         entry: dict = {"step": index + 1}
         try:
             action, params = _normalize_step(raw)
@@ -715,13 +980,20 @@ def run_steps(session: BrowserSession, steps: list, timeout_s: float) -> dict:
             entry.update({"ok": False, "error": str(exc)})
         entry["ms"] = round((time.monotonic() - step_start) * 1000)
         results.append(entry)
-        if not entry["ok"]:
-            ok = False
+        if not entry["ok"] or entry.get("blocked"):
+            ok = ok and entry["ok"]
+            blocked = entry.get("blocked")
             if index + 1 < len(steps):
                 entry["skipped_remaining"] = len(steps) - index - 1
             break
 
     summary: dict = {"ok": ok, "steps": results}
+    if blocked:
+        summary["blocked"] = blocked
+    if run.settings.mode != rx.OFF:
+        run.telemetry.write({"kind": "batch", "ts": round(time.time(), 3), "session": hermes_session,
+                             "mode": run.settings.mode, "steps": len(results), "ok": ok,
+                             "ms": round((time.monotonic() - started) * 1000), **run.reflex_totals})
     try:
         if run.client.connected:
             tree = session.tabs()
@@ -842,7 +1114,8 @@ def bidi_exec(args: dict, **kwargs) -> Any:
         return json.dumps({"ok": False, "error": "the browser is busy with another bidi_exec call; try again"})
     try:
         try:
-            result = run_steps(session, steps, timeout_s)
+            result = run_steps(session, steps, timeout_s, reflex_settings(), _telemetry(),
+                               str(kwargs.get("session_id") or kwargs.get("task_id") or ""))
         except bc.BiDiError as exc:
             return json.dumps({"ok": False, **_connection_help(exc)})
         except Exception as exc:  # never raise into Hermes
@@ -859,6 +1132,10 @@ def bidi_status(args: dict, **kwargs) -> str:
     cfg = connection_config()
     endpoint = cfg.ws_url if cfg.mode == bc.DIRECT else cfg.webdriver_url
     out: dict = {"mode": cfg.mode, "endpoint": endpoint}
+    settings = reflex_settings()
+    out["reflexes"] = {"mode": settings.mode, "cookie_policy": settings.cookie_policy}
+    if settings.decider is not None:
+        out["reflexes"]["decider"] = settings.decider.status()
     session = get_session()
     if not session.lock.acquire(timeout=10):
         return json.dumps({**out, "connected": True, "busy": True})

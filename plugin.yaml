@@ -48,6 +48,50 @@ config_schema:
     type: float
     default: 30
     description: Seconds to wait for a single BiDi command before giving up.
+  reflexes:
+    type: str
+    default: "rules"
+    description: >-
+      Local checks after navigations and clicks: "off", "rules" (known consent platforms, CAPTCHA
+      widgets, HTTP status, spinners) or "decider" (rules, plus the local decision model for pages
+      the rules can't classify).
+  cookie_policy:
+    type: str
+    default: "reject"
+    description: >-
+      What the cookie-banner reflex clicks: "reject" (reject or close, never accept), "accept", or
+      "off" to leave banners alone.
+  loading_wait_s:
+    type: int
+    default: 8
+    description: Longest time a reflex waits for a still-loading page before returning it anyway.
+  decider_backend:
+    type: str
+    default: "llama"
+    description: '"llama" (llama.cpp llama-server) or "ollama" (Ollama 0.35+).'
+  decider_url:
+    type: str
+    default: ""
+    description: >-
+      /v1/systemone endpoint. Empty uses the backend default (llama-server
+      http://127.0.0.1:9931/v1/systemone as started by launchers/launch_decider.sh, Ollama
+      http://127.0.0.1:11434/v1/systemone).
+  decider_model:
+    type: str
+    default: ""
+    description: Model name to request (e.g. "pplx-decider-flash:4b" on Ollama). Empty uses the server's loaded model.
+  decider_keep_alive:
+    type: str
+    default: "10m"
+    description: Ollama only. How long the model stays loaded between calls.
+  decider_timeout_s:
+    type: float
+    default: 2.0
+    description: Give up on a decider call after this many seconds and fall back to the rules.
+  decider_images:
+    type: bool
+    default: false
+    description: Also send a viewport screenshot (JPEG) to the decision model. Slower; needs a vision-capable model.
   idle_release_s:
     type: float
     default: 300

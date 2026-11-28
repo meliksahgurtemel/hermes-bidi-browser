@@ -53,11 +53,14 @@ def run(*steps):
 class LiveZenTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
+        cls._telemetry = tools._telemetry
+        tools._telemetry = lambda: tools.rx.Telemetry(None)  # keep test runs out of the real log
         tools.set_session(None)
 
     @classmethod
     def tearDownClass(cls):
         tools.set_session(None)  # end the BiDi session so the browser stays usable
+        tools._telemetry = cls._telemetry
 
     def setUp(self):
         out = run({"new_tab": FIXTURE_URL})
@@ -158,6 +161,18 @@ class LiveZenTests(unittest.TestCase):
         out = run({"screenshot": {}})
         self.assertTrue(out.get("_multimodal"), "screenshots return Hermes's multimodal envelope")
         self.assertTrue(out["content"][1]["image_url"]["url"].startswith("data:image/png;base64,"))
+
+    def test_current_tab_survives_a_release(self):
+        """Gecko issues new tab and element ids per session; the turn-end release must not lose the tab."""
+        out = run({"interactive_elements": {}})
+        self.assertTrue(out["ok"], out)
+        self.assertTrue(tools.get_session().release())   # what on_session_end does after every turn
+        out = run({"js": "document.title"}, {"click": 1})
+        self.assertEqual(out["steps"][0]["result"], "Fixture", "still working in the same tab")
+        self.assertIn("interactive_elements", out["steps"][1]["error"], "old element numbers are void")
+        out = run({"goto": FIXTURE_URL.replace("Shop", "Shop again")}, {"js": "document.querySelector('h1').textContent"})
+        self.assertTrue(out["ok"], out)
+        self.assertEqual(out["steps"][1]["result"], "Shop again")
 
     def test_status(self):
         out = json.loads(tools.bidi_status({}))
