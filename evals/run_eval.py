@@ -3,23 +3,21 @@
 
 Runs every task in evals/tasks.json as a one-shot ``hermes chat`` under each reflex mode (arm):
 
-    off      no reflexes: the model handles banners, spinners and walls itself
-    rules    deterministic rules only
-    decider  rules + the local decision model for pages the rules can't classify
+    off   no reflexes: the model handles banners, spinners and walls itself
+    on    the plugin's local reflexes (the default)
 
-and reports per task and arm: success rate, LLM calls (turns), wall-clock time, input / cached /
-output tokens, bidi_exec calls, and from the plugin's telemetry the reflex work done locally
-(decider calls and ms, banners dismissed, time spent waiting).
+and reports per task and arm: success rate, LLM calls (turns), wall-clock time, prompt and output
+tokens, bidi_exec calls, and from the plugin's telemetry the reflex work done locally (banners
+dismissed, time spent waiting, pages flagged as blocked).
 
 Runs are interleaved (round 1: every task under every arm in shuffled order, then round 2, ...)
 so drift in the provider's latency spreads evenly across arms.
 
-Prerequisites: the plugin is enabled in Hermes, ./launchers/launch_zen.sh is running, and for the
-decider arm ./launchers/launch_decider.sh is running. The eval switches
+Prerequisites: the plugin is enabled in Hermes and ./launchers/launch_zen.sh is running. The eval switches
 ``plugins.entries.bidi-browser.settings.reflexes`` between arms and restores it at the end.
 
-    python evals/run_eval.py --runs 5                    # full eval: 5 tasks x 3 arms x 5 runs
-    python evals/run_eval.py --runs 1 --arms off,rules   # quick smoke run
+    python evals/run_eval.py --runs 2                    # 10 tasks x 2 arms x 2 runs
+    python evals/run_eval.py --runs 1 --suite fixtures   # quick smoke run on the local fixtures
     python evals/run_eval.py --report evals/results/<file>.jsonl   # re-print a saved run
 """
 
@@ -35,7 +33,6 @@ import subprocess
 import sys
 import tempfile
 import time
-import urllib.request
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -45,7 +42,7 @@ sys.path.insert(0, str(HERE.parent))
 from fixtures import FixtureServer  # noqa: E402
 
 SETTING = "plugins.entries.bidi-browser.settings.reflexes"
-ARMS = ("off", "rules", "decider")
+ARMS = ("off", "on")
 SESSION_RE = re.compile(r"local-[0-9a-f]{20,}")
 TELEMETRY = Path.home() / ".hermes" / "plugin-data" / "bidi-browser" / "telemetry.jsonl"
 
@@ -127,7 +124,7 @@ def session_metrics(rec: dict, task: dict) -> dict:
 
 
 def telemetry_for(session_id: str) -> dict:
-    totals = {"reflex_checks": 0, "decider_calls": 0, "decider_ms": 0.0, "dismissed": 0, "waited_ms": 0, "blocked": 0,
+    totals = {"reflex_checks": 0, "dismissed": 0, "waited_ms": 0, "blocked": 0,
               "modes_seen": []}
     if not TELEMETRY.exists():
         return totals
@@ -141,12 +138,9 @@ def telemetry_for(session_id: str) -> dict:
         if row.get("mode") not in totals["modes_seen"]:
             totals["modes_seen"].append(row.get("mode"))
         totals["reflex_checks"] += row.get("checks", 0)
-        totals["decider_calls"] += row.get("decider_calls", 0)
-        totals["decider_ms"] += row.get("decider_ms", 0.0)
         totals["dismissed"] += row.get("dismissed", 0)
         totals["waited_ms"] += row.get("waited_ms", 0)
         totals["blocked"] += row.get("blocked", 0)
-    totals["decider_ms"] = round(totals["decider_ms"], 1)
     return totals
 
 
@@ -164,14 +158,6 @@ def preflight(arms: list[str]) -> None:
         client.close()
     except Exception as exc:  # noqa: BLE001 - report any failure plainly
         raise SystemExit(f"browser not reachable ({exc}). Start it: ./launchers/launch_zen.sh") from exc
-    if "decider" in arms:
-        body = json.dumps({"state": "ping", "questions": {"q": {"type": "noul", "instructions": "Is this a ping?"}}})
-        request = urllib.request.Request("http://127.0.0.1:9931/v1/systemone", data=body.encode(),
-                                         headers={"Content-Type": "application/json"})
-        try:
-            urllib.request.build_opener(urllib.request.ProxyHandler({})).open(request, timeout=10).read()
-        except Exception as exc:  # noqa: BLE001
-            raise SystemExit(f"decider not reachable ({exc}). Start it: ./launchers/launch_decider.sh") from exc
 
 
 # ─── report ──────────────────────────────────────────────────────────────────
@@ -190,8 +176,8 @@ def summarize(rows: list[dict], task_ids: list[str], arms: list[str]) -> str:
     for r in rows:  # Hermes splits the prompt between fresh and cached tokens differently per run
         r["prompt_tokens"] = (r.get("input_tokens") or 0) + (r.get("cache_read_tokens") or 0)
     header = ("| task | arm | success | LLM calls | bidi calls | wall s | prompt tok (input+cached) | "
-              "output tok | decider calls | decider ms | banners | waited ms | blocked |")
-    lines += [header, "|" + "---|" * 13]
+              "output tok | banners | waited ms | blocked |")
+    lines += [header, "|" + "---|" * 11]
 
     def row_for(label: str, arm: str, group: list[dict]) -> str:
         ok = [r for r in group if r.get("success") is not None]
@@ -202,7 +188,7 @@ def summarize(rows: list[dict], task_ids: list[str], arms: list[str]) -> str:
             return fmt.format(m) if m is not None else "-"
         return (f"| {label} | {arm} | {rate} | {med('llm_calls', '{:g}')} | {med('bidi_calls', '{:g}')} | "
                 f"{med('wall_s', '{:.1f}')} | {med('prompt_tokens')} | "
-                f"{med('output_tokens')} | {med('decider_calls', '{:g}')} | {med('decider_ms')} | "
+                f"{med('output_tokens')} | "
                 f"{med('dismissed', '{:g}')} | {med('waited_ms')} | {med('blocked', '{:g}')} |")
 
     for task in task_ids:
@@ -213,7 +199,7 @@ def summarize(rows: list[dict], task_ids: list[str], arms: list[str]) -> str:
     lines.append("")
     lines.append("**All tasks (medians per chat):**")
     lines.append("")
-    lines += [header, "|" + "---|" * 13]
+    lines += [header, "|" + "---|" * 11]
     for arm in arms:
         group = [r for r in rows if r["arm"] == arm]
         if group:
@@ -309,7 +295,7 @@ def main() -> int:
                         print(f"[{n:>3}/{total}] {status} {task['id']:<18} {arm:<8} "
                               f"llm={row.get('llm_calls')} bidi={row.get('bidi_calls')} "
                               f"wall={row['wall_s']:.1f}s in={row.get('input_tokens')} "
-                              f"decider={row.get('decider_calls', 0)}", flush=True)
+                              f"banners={row.get('dismissed', 0)} waited={row.get('waited_ms', 0)}ms", flush=True)
     finally:
         set_arm(original)
         print(f"restored {SETTING} = {original or '(default)'}")

@@ -85,6 +85,10 @@ class HandlerTests(unittest.TestCase):
             s = tools.reflex_settings()
             self.assertEqual(s.mode, "off")
             self.assertEqual(s.cookie_policy, "off")
+            values.update(reflexes=True)            # bare `on`
+            self.assertEqual(tools.reflex_settings().mode, "on")
+            values.update(reflexes="rules")         # older name
+            self.assertEqual(tools.reflex_settings().mode, "on")
         finally:
             tools.set_config_reader(lambda key, default=None: default)
 

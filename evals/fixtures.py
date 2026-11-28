@@ -101,7 +101,7 @@ PAGES = {
       <script>function choose(v){window.consent=v;document.querySelector('[data-banner]').remove();
         document.getElementById('content').style.display='block';}</script>"""),
     # German consent wall whose wording avoids every keyword the rules know ("cookie", "consent",
-    # "Datenschutz"...): the rules are unsure, the decision model has to recognise it.
+    # "Datenschutz"...): a known gap of the rules, kept to measure what an unrecognised banner costs.
     "/cookie/unlabelled": _page("Stadtanzeiger", """
       <div id="content" style="display:none">""" + ARTICLE.replace("Field notes on browser automation",
                                                                   "Stadtrat beschließt neuen Uferpark") + """</div>

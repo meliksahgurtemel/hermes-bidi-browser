@@ -6,10 +6,12 @@ After a navigation (and, more lightly, after a click or key press) the step runn
 2. Is the page still loading?              -> wait and re-check instead of returning a half page
 3. Is it a CAPTCHA, bot wall or error page? -> stop the batch and say so plainly
 
-Every question is answered by deterministic rules first (known consent platforms, CAPTCHA
-iframes, HTTP status, spinners). Rules answer True, False or None (unsure). Only unsure answers
-go to the optional local decision model (``decider.py``), so the model costs nothing on pages the
-rules already understand. Modes: ``off``, ``rules``, ``decider`` (rules + model).
+Every question is answered by deterministic rules (known consent platforms, CAPTCHA iframes,
+HTTP status, spinners). The rules answer True, False or None (unsure); unsure counts as "no", so
+the reflex only acts on what it recognises. Modes: ``on`` (default) and ``off``.
+
+A local decision model for the unsure cases was built and measured (see the
+``experiment/decider`` branch); it changed an outcome too rarely to justify its setup cost.
 """
 
 from __future__ import annotations
@@ -23,20 +25,11 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Optional
 
-try:
-    from . import decider as dm
-except ImportError:  # imported directly (tests, scripts)
-    import decider as dm  # type: ignore[no-redef]
-
 logger = logging.getLogger(__name__)
 
-OFF, RULES, DECIDER = "off", "rules", "decider"
-MODES = (OFF, RULES, DECIDER)
-COOKIE_P = 0.75
-CAPTCHA_P = 0.75
-STATE_P = 0.6
+ON, OFF = "on", "off"
+MODES = (ON, OFF)
 POLL_S = 0.5
-MAX_DECIDER_CALLS_PER_CHECK = 3
 
 # ─── in-page scripts (run in the isolated sandbox) ───────────────────────────
 
@@ -134,7 +127,6 @@ PAGE_SIGNALS = r"""
   const body = document.body;
   const text = body ? squash(body.innerText || '', 100000) : '';
   out.text_len = text.length;
-  out.text_head = text.slice(0, 1200);
   const h1 = document.querySelector('h1');
   out.h1 = h1 ? squash(h1.innerText, 120) : '';
 
@@ -184,9 +176,6 @@ PAGE_SIGNALS = r"""
   const ERR = /\b(404|page not found|not found|403|forbidden|access denied|500 internal server error|internal server error|502 bad gateway|bad gateway|503|service unavailable|this page (isn'?t|is not) available|sayfa bulunamadı)\b/i;
   out.error_phrase = ((document.title + ' | ' + out.h1).match(ERR) || [])[0] || '';
 
-  // a few visible controls, for the decision model
-  out.controls = q('a[href], button, input:not([type=hidden]), select, textarea, [role="button"]').filter(vis).slice(0, 20)
-    .map((el) => (el.tagName.toLowerCase() === 'a' ? 'link' : el.tagName.toLowerCase()) + ' "' + label(el) + '"');
   return out;
 }
 """
@@ -194,10 +183,8 @@ PAGE_SIGNALS = r"""
 # Finds the button to press for the current cookie banner under ``policy`` ("reject" or "accept").
 # Returns {node, label, kind} or {node: null, available: [...kinds]}.
 FIND_CONSENT_BUTTON = r"""
-(policy, anyOverlay) => {
+(policy) => {
 """ + _SHARED_JS + r"""
-  // anyOverlay: the decision model confirmed a banner whose wording the rules don't know
-  // (another language, unusual phrasing), so search every overlay, not only consent-worded ones.
   const order = policy === 'accept' ? ['accept', 'reject', 'close'] : ['reject', 'close'];
   const candidates = [];
   for (const [name, container, reject, accept] of CMPS) {
@@ -205,7 +192,7 @@ FIND_CONSENT_BUTTON = r"""
     for (const el of q(reject).filter(vis)) candidates.push({ el, kind: 'reject', src: 'cmp:' + name });
     for (const el of q(accept).filter(vis)) candidates.push({ el, kind: 'accept', src: 'cmp:' + name });
   }
-  const scopes = overlays().filter((o) => anyOverlay || CONSENT_RE.test(textOf(o)));
+  const scopes = overlays().filter((o) => CONSENT_RE.test(textOf(o)));
   if (!scopes.length && CONSENT_RE.test((document.body && document.body.innerText || '').slice(0, 3000))) scopes.push(document.body);
   for (const scope of scopes) {
     for (const el of controlsIn(scope)) {
@@ -290,70 +277,10 @@ def judge(sig: dict) -> Verdict:
     return v
 
 
-# ─── decision model ──────────────────────────────────────────────────────────
-
-QUESTIONS = {
-    "cookie_banner": dm.noul("Is a cookie, privacy or consent banner or dialog shown on this page?"),
-    "captcha": dm.noul("Is this page a CAPTCHA, bot check or 'verify you are human' challenge that blocks it?"),
-    "page_state": dm.choice("What state is this web page in?", {
-        "ready": "The page's main content has loaded and is usable",
-        "still_loading": "Still loading: spinners, skeleton placeholders or 'loading' text instead of content",
-        "blocked": "An error, 'not found', access-denied or CAPTCHA page blocks the content",
-    }),
-}
-
-
-STATE_TEXT_CHARS = 400   # measured on an M3: ~1.2 ms per input token, so the state stays ~300-450 tokens
-STATE_CONTROLS = 8
-
-
-_QUESTION_FOR = {"cookie": "cookie_banner", "captcha": "captcha", "loading": "page_state"}
-
-
-def questions_for(verdict: "Verdict") -> dict:
-    """Only ask what the rules could not answer: every question adds input tokens (and latency)."""
-    names = {_QUESTION_FOR[n] for n in verdict.unsure} or set(QUESTIONS)
-    return {name: QUESTIONS[name] for name in QUESTIONS if name in names}
-
-
-def decider_state(sig: dict) -> str:
-    """Compact text description of the page (a few hundred tokens) for the decision model."""
-    lines = [f"URL: {_host_path(sig.get('url'))}", f"Title: {sig.get('title', '')[:150]}",
-             f"Load state: {sig.get('ready')}" + (f", HTTP {sig['status']}" if sig.get("status") else "")]
-    if sig.get("h1"):
-        lines.append(f"Main heading: {sig['h1']}")
-    consent = sig.get("consent")
-    if consent:
-        lines.append(f"Overlay ({consent.get('kind')}): {consent.get('text', '')[:250]}")
-    for o in (sig.get("overlays") or [])[:2]:
-        if o.get("text"):
-            lines.append(f"Overlay covering {o.get('area')}% of the screen: {o.get('text', '')[:160]}")
-    load = sig.get("loading") or {}
-    if load.get("spinners") or load.get("skeletons"):
-        lines.append(f"Visible spinners: {load.get('spinners', 0)}, skeleton placeholders: {load.get('skeletons', 0)}")
-    if sig.get("controls"):
-        lines.append("Visible controls: " + "; ".join(sig["controls"][:STATE_CONTROLS]))
-    lines.append(f"Page text ({sig.get('text_len', 0)} chars total), start: "
-                 f"{str(sig.get('text_head', ''))[:STATE_TEXT_CHARS]}")
-    return "\n".join(lines)
-
-
-def merge(v: Verdict, d: Optional[dm.Decision]) -> Verdict:
-    """Fill the rules' unsure answers from the model; the rules' firm answers always win."""
-    if d is None or not d.ok:
-        for name in v.unsure:
-            setattr(v, name, False)  # no model: treat "unsure" as "no", like the rules-only mode
-        return v
-    label, p_state = d.choice("page_state")
-    if v.cookie is None:
-        v.cookie = (d.p("cookie_banner") or 0.0) >= COOKIE_P
-    if v.captcha is None:
-        v.captcha = (d.p("captcha") or 0.0) >= CAPTCHA_P
-    if v.loading is None:
-        v.loading = label == "still_loading" and p_state >= STATE_P
-    if not v.error and label == "blocked" and p_state >= 0.85 and not v.captcha:
-        v.error = True
-        v.detail["error"] = f"decider: blocked ({p_state:.2f})"
+def resolve(v: Verdict) -> Verdict:
+    """Unsure counts as "no": the reflex acts only on what the rules recognise."""
+    for name in v.unsure:
+        setattr(v, name, False)
     return v
 
 
@@ -377,15 +304,6 @@ class Telemetry:
                     fh.write(line + "\n")
         except Exception:
             logger.debug("telemetry write failed", exc_info=True)
-
-
-def _host_path(url: Any) -> str:
-    if not isinstance(url, str):
-        return ""
-    if url.startswith("data:"):
-        return "data:…"
-    parts = urllib.parse.urlsplit(url)
-    return (parts.netloc + parts.path)[:150]
 
 
 def host(url: Any) -> str:

@@ -1,4 +1,4 @@
-"""Live tests of the reflexes (rules mode) against the local fixture site.
+"""Live tests of the reflexes against the local fixture site.
 
     ./launchers/launch_zen.sh --headless
     BIDI_LIVE=1 python -m unittest tests.test_live_reflexes -v
@@ -19,7 +19,7 @@ sys.path.insert(0, str(ROOT / "evals"))
 import tools  # noqa: E402
 from fixtures import FixtureServer  # noqa: E402
 
-SETTINGS = {"reflexes": "rules", "cookie_policy": "reject", "idle_release_s": 0}
+SETTINGS = {"reflexes": "on", "cookie_policy": "reject", "idle_release_s": 0}
 
 
 def run(*steps):
@@ -104,14 +104,12 @@ class LiveReflexTests(unittest.TestCase):
     def test_clean_page_adds_nothing(self):
         out = self.goto("/")
         step = out["steps"][0]
-        for key in ("cookie_banner", "waited_ms", "blocked", "decider_ms"):
+        for key in ("cookie_banner", "waited_ms", "blocked"):
             self.assertNotIn(key, step)
 
     def test_unknown_wording_is_left_to_the_model(self):
-        if SETTINGS["reflexes"] != "rules":
-            self.skipTest("rules mode only")
         out = self.goto("/cookie/unlabelled", {"js": "window.consent ?? null"})
-        self.assertNotIn("cookie_banner", out["steps"][0], "rules alone don't recognise this banner")
+        self.assertNotIn("cookie_banner", out["steps"][0], "known gap: the rules don't recognise this wording")
         self.assertIsNone(out["steps"][1]["result"])
 
     def test_off_mode(self):
@@ -121,54 +119,13 @@ class LiveReflexTests(unittest.TestCase):
             self.assertNotIn("cookie_banner", out["steps"][0])
             self.assertIsNone(out["steps"][1]["result"])
         finally:
-            SETTINGS["reflexes"] = "rules"
+            SETTINGS["reflexes"] = "on"
 
     def test_click_into_slow_page_waits(self):
         out = run({"goto": self.base + "/"}, {"js": "document.querySelector('a').href = '/slow'; 1"},
                   {"click": "text:Next article"}, {"page_text": {"max_chars": 200}})
         self.assertTrue(out["ok"], out)
         self.assertGreaterEqual(out["steps"][2].get("waited_ms", 0), 1500, out["steps"][2])
-
-
-@unittest.skipUnless(os.environ.get("BIDI_LIVE") == "1" and os.environ.get("BIDI_DECIDER") == "1",
-                     "set BIDI_LIVE=1 BIDI_DECIDER=1 with launch_zen.sh and launch_decider.sh running")
-class LiveDeciderTests(LiveReflexTests.__mro__[0]):  # same fixtures and setup
-    @classmethod
-    def setUpClass(cls):
-        SETTINGS["reflexes"] = "decider"
-        super().setUpClass()
-
-    @classmethod
-    def tearDownClass(cls):
-        super().tearDownClass()
-        SETTINGS["reflexes"] = "rules"
-
-    def test_off_mode(self):  # not meaningful here
-        pass
-
-    def test_clean_page_adds_nothing(self):
-        out = self.goto("/")
-        self.assertNotIn("decider_ms", out["steps"][0], "pages the rules understand cost no model call")
-
-    def test_unclear_banner_is_recognised_by_the_model(self):
-        out = self.goto("/cookie/unclear", {"js": "window.consent ?? null"})
-        step = out["steps"][0]
-        self.assertIn("decider_ms", step, step)
-        self.assertTrue(step.get("cookie_banner", "").startswith("left open"), step)
-        self.assertIsNone(out["steps"][1]["result"], "neither 'Continue' nor 'Preferences' is pressed")
-
-    def test_model_confirmed_banner_in_unknown_wording_is_rejected(self):
-        out = self.goto("/cookie/unlabelled", {"js": "window.consent ?? null"})
-        step = out["steps"][0]
-        self.assertIn("decider_ms", step, step)
-        self.assertTrue(step.get("cookie_banner", "").startswith("dismissed: reject"), step)
-        self.assertEqual(out["steps"][1]["result"], "rejected")
-
-    def test_spinner_on_a_full_page_does_not_wait(self):
-        out = self.goto("/busy-but-ready")
-        step = out["steps"][0]
-        self.assertIn("decider_ms", step, step)
-        self.assertNotIn("waited_ms", step, step)
 
 
 if __name__ == "__main__":

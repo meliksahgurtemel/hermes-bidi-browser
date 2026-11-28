@@ -1,5 +1,5 @@
 {
-  "description": "Browser tasks for the reflexes A/B. Suite 'fixtures': deterministic pages on the local fixture site ({base}), graded by exact strings. Suite 'live': read-only tasks on real sites (no sign-in, no cart, no booking), auto-graded for a plausible answer (expect_regex, and none of fail_if_any); spot-check them.",
+  "description": "Browser tasks for the reflexes A/B (reflexes off vs on). Suite 'fixtures': deterministic pages on the local fixture site ({base}), graded by exact strings. Suite 'live': read-only tasks on real sites (no sign-in, no cart, no booking), auto-graded for a plausible answer (expect_regex, and none of fail_if_any); spot-check them.",
   "tasks": [
     {
       "id": "consent_wall",
@@ -12,7 +12,7 @@
     },
     {
       "id": "consent_unlabelled",
-      "saves": "cookie banner the rules can't read (German, no consent keywords): only the decision model recognises it",
+      "saves": "known gap: a German consent wall the rules don't recognise (the model must dismiss it itself)",
       "prompt": "Using the Zen browser tools, open {base}/cookie/unlabelled and tell me the main headline of the article.",
       "expect_any": [
         "Stadtrat beschließt neuen Uferpark",
@@ -52,7 +52,7 @@
       "id": "live_amazon",
       "suite": "live",
       "saves": "real consent / location prompts, heavy JS results page",
-      "prompt": "Using the Zen browser tools, open https://www.amazon.com, search for 'kindle paperwhite', and tell me the title and price of the first search result. Do not sign in or add anything to the cart.",
+      "prompt": "Using the Zen browser tools, open https://www.amazon.com, search for 'kindle paperwhite', and tell me the title and price of the first search result that shows a price. Do not sign in or add anything to the cart.",
       "expect_regex": "(\\$|USD|TRY|TL|€|£)\\s?\\d|\\d[\\d.,]*\\s?(\\$|USD|TRY|TL|€|£)",
       "fail_if_any": [
         "captcha",

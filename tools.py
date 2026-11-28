@@ -24,12 +24,10 @@ from typing import Any, Callable, Optional
 
 try:  # loaded by Hermes as a package
     from . import bidi_client as bc
-    from . import decider as dm
     from . import page_scripts as js
     from . import reflexes as rx
 except ImportError:  # imported directly (tests, scripts)
     import bidi_client as bc  # type: ignore[no-redef]
-    import decider as dm  # type: ignore[no-redef]
     import page_scripts as js  # type: ignore[no-redef]
     import reflexes as rx  # type: ignore[no-redef]
 
@@ -111,15 +109,9 @@ def connection_config() -> bc.ConnectionConfig:
 
 @dataclass
 class ReflexSettings:
-    mode: str = rx.RULES
+    mode: str = rx.ON
     cookie_policy: str = "reject"     # reject | accept | off
     loading_wait_s: float = 8.0
-    decider_images: bool = False
-    decider: Optional[dm.Decider] = None
-
-
-_deciders: dict = {}
-_deciders_lock = threading.Lock()
 
 
 def reflex_settings() -> ReflexSettings:
@@ -132,26 +124,17 @@ def reflex_settings() -> ReflexSettings:
         return default if value is None else value
 
     def word(value) -> str:
-        # YAML 1.1 reads a bare `off` (what `hermes config set ... off` writes) as boolean False.
-        if value is False:
-            return "off"
+        # YAML 1.1 reads bare `on`/`off` (what `hermes config set ... off` writes) as booleans.
+        if isinstance(value, bool):
+            return "on" if value else "off"
         return str(value).strip().lower()
 
     s = ReflexSettings()
-    mode = word(get("reflexes", rx.RULES))
-    s.mode = mode if mode in rx.MODES else rx.RULES
+    mode = word(get("reflexes", rx.ON))
+    s.mode = rx.OFF if mode in ("off", "false", "no", "0") else rx.ON  # "rules" (older name) means on
     policy = word(get("cookie_policy", "reject"))
     s.cookie_policy = policy if policy in ("reject", "accept", "off") else "reject"
     s.loading_wait_s = float(_bounded_int(get("loading_wait_s", 8), 8, 0, 60))
-    s.decider_images = dm._truthy(get("decider_images", False))
-    if s.mode == rx.DECIDER:
-        cfg = dm.DeciderConfig.from_mapping({
-            "enabled": True, "backend": get("decider_backend", dm.LLAMA), "url": get("decider_url", ""),
-            "model": get("decider_model", ""), "keep_alive": get("decider_keep_alive", "10m"),
-            "timeout_s": get("decider_timeout_s", 2.0)})
-        key = (cfg.backend, cfg.endpoint, cfg.model, cfg.keep_alive, cfg.timeout_s)
-        with _deciders_lock:  # one instance per config, so the failure backoff persists across calls
-            s.decider = _deciders.setdefault(key, dm.Decider(cfg))
     return s
 
 
@@ -472,8 +455,7 @@ class _Run:
         self.telemetry = telemetry or rx.Telemetry(None)
         self.hermes_session = hermes_session
         self.step_index = 0
-        self.reflex_totals = {"checks": 0, "decider_calls": 0, "decider_ms": 0.0, "dismissed": 0,
-                              "waited_ms": 0, "blocked": 0}
+        self.reflex_totals = {"checks": 0, "dismissed": 0, "waited_ms": 0, "blocked": 0}
 
     # reflexes --------------------------------------------------------------
 
@@ -485,28 +467,25 @@ class _Run:
         started = rx.now_ms()
         ctx = self.ctx
         record: dict = {"kind": "check", "ts": round(time.time(), 3), "session": self.hermes_session, "step": self.step_index,
-                        "trigger": trigger, "navigated": navigated, "mode": s.mode, "decider": []}
+                        "trigger": trigger, "navigated": navigated, "mode": s.mode}
         sig = self._signals(ctx)
         if sig is None:
             return {}
         record["host"] = rx.host(sig.get("url"))
-        verdict = self._judge(sig, navigated, record)
+        verdict = self._judge(sig, navigated)
         record["rules"] = rx.judge(sig).as_dict()
         out: dict = {}
 
         if navigated and verdict.cookie and s.cookie_policy != "off":
-            # The model confirmed a banner the rules could not read: search every overlay.
-            model_found = rx.judge(sig).cookie is None
-            out["cookie_banner"] = self._dismiss(ctx, record, any_overlay=model_found)
+            out["cookie_banner"] = self._dismiss(ctx, record)
             if out["cookie_banner"].startswith("dismissed"):
                 time.sleep(min(0.3, self.remaining()))
                 sig = self._signals(ctx) or sig
-                verdict = self._judge(sig, navigated, record)
+                verdict = self._judge(sig, navigated)
                 if verdict.cookie:
                     out["cookie_banner"] += " (still visible)"
 
         waited = 0.0
-        last_decider = time.monotonic()
         while verdict.loading and waited < s.loading_wait_s and self.deadline - time.monotonic() > 1.0:
             time.sleep(rx.POLL_S)
             waited += rx.POLL_S
@@ -515,17 +494,8 @@ class _Run:
             if not navigated:
                 fresh.cookie = False
             if fresh.loading is None:
-                calls = len(record["decider"])
-                if (s.mode == rx.DECIDER and calls < rx.MAX_DECIDER_CALLS_PER_CHECK
-                        and time.monotonic() - last_decider >= 1.5):
-                    last_decider = time.monotonic()
-                    fresh = rx.merge(fresh, self._decide(sig, record))
-                else:
-                    fresh.loading = True  # still unsure: keep waiting until the rules see content
-                    fresh = rx.merge(fresh, None)
-            else:
-                fresh = rx.merge(fresh, None)
-            verdict = fresh
+                fresh.loading = True  # we started waiting on firm evidence; wait until the rules see content
+            verdict = rx.resolve(fresh)
         if waited:
             out["waited_ms"] = int(waited * 1000)
         if verdict.loading:
@@ -537,15 +507,10 @@ class _Run:
         elif verdict.error:
             out["blocked"] = {"kind": "error", "detail": verdict.detail.get("error", "")}
 
-        decider_ms = sum(c.get("ms", 0) for c in record["decider"])
-        if any(c.get("ok") for c in record["decider"]):
-            out["decider_ms"] = round(decider_ms)
         record.update({"final": verdict.as_dict(), "result": out, "total_ms": round(rx.now_ms() - started, 1)})
         self.telemetry.write(record)
         t = self.reflex_totals
         t["checks"] += 1
-        t["decider_calls"] += len(record["decider"])
-        t["decider_ms"] += decider_ms
         t["waited_ms"] += int(waited * 1000)
         t["dismissed"] += int(str(out.get("cookie_banner", "")).startswith("dismissed"))
         t["blocked"] += int("blocked" in out)
@@ -559,43 +524,13 @@ class _Run:
             logger.debug("reflex signals failed: %s", exc)
             return None
 
-    def _judge(self, sig: dict, navigated: bool, record: dict) -> "rx.Verdict":
+    def _judge(self, sig: dict, navigated: bool) -> "rx.Verdict":
         verdict = rx.judge(sig)
         if not navigated:
             verdict.cookie = False  # banners are handled after navigations only
-        if verdict.unsure and self.settings.mode == rx.DECIDER:
-            return rx.merge(verdict, self._decide(sig, record))
-        return rx.merge(verdict, None)
+        return rx.resolve(verdict)
 
-    def _decide(self, sig: dict, record: dict) -> Optional[dm.Decision]:
-        decider = self.settings.decider
-        if decider is None or not decider.available:
-            record["decider"].append({"ok": False, "ms": 0, "error": "unavailable"})
-            return None
-        images = None
-        if self.settings.decider_images:
-            try:
-                images = [self.client.send("browsingContext.captureScreenshot", {
-                    "context": self.ctx, "format": {"type": "image/jpeg", "quality": 0.5}})["data"]]
-            except bc.BiDiError:
-                images = None
-        decision = decider.decide(rx.decider_state(sig), rx.questions_for(rx.judge(sig)), images)
-        entry = {"ok": decision.ok, "ms": decision.ms}
-        if decision.ok:
-            if "cookie_banner" in decision.answers:
-                entry["p_cookie"] = round(decision.p("cookie_banner"), 3)
-            if "captcha" in decision.answers:
-                entry["p_captcha"] = round(decision.p("captcha"), 3)
-            if "page_state" in decision.answers:
-                label, p = decision.choice("page_state")
-                entry["page_state"] = [label, round(p, 3)]
-            entry["input_tokens"] = decision.input_tokens
-        else:
-            entry["error"] = decision.error
-        record["decider"].append(entry)
-        return decision
-
-    def _dismiss(self, ctx: str, record: dict, any_overlay: bool = False) -> str:
+    def _dismiss(self, ctx: str, record: dict) -> str:
         """Click the banner's reject (or, if allowed, accept) button, in the page or a consent iframe."""
         policy = self.settings.cookie_policy
         targets = [ctx]
@@ -609,8 +544,7 @@ class _Run:
         available: set = set()
         for target in targets:
             try:
-                hit = self.client.call_function(target, rx.FIND_CONSENT_BUTTON, [policy, any_overlay],
-                                                 sandbox=SANDBOX)
+                hit = self.client.call_function(target, rx.FIND_CONSENT_BUTTON, [policy], sandbox=SANDBOX)
             except bc.BiDiError:
                 continue
             node = (hit or {}).get("node")
@@ -1143,8 +1077,6 @@ def bidi_status(args: dict, **kwargs) -> str:
     out: dict = {"mode": cfg.mode, "endpoint": endpoint}
     settings = reflex_settings()
     out["reflexes"] = {"mode": settings.mode, "cookie_policy": settings.cookie_policy}
-    if settings.decider is not None:
-        out["reflexes"]["decider"] = settings.decider.status()
     session = get_session()
     if not session.lock.acquire(timeout=10):
         return json.dumps({**out, "connected": True, "busy": True})

@@ -2,7 +2,7 @@
 
 > One-page product teardown. Sections marked ✏️ are yours to write; the rest is drafted from what
 > building and measuring the plugin showed. Replace the results table with the output of
-> `python evals/run_eval.py --runs 5` (it writes `evals/results/eval-<time>.md`).
+> `python evals/run_eval.py --runs 2` (it writes `evals/results/eval-<time>.md`).
 
 ## 1. Problem ✏️
 
@@ -19,11 +19,10 @@ Two costs in Hermes's browser automation:
 ## 2. What shipped
 
 - `bidi_exec`: batched JSON steps over W3C WebDriver BiDi (no code execution in the agent process).
-- Reflexes after every navigation: reject cookie banners, wait out loading pages, stop on bot walls
-  and error pages.
-- Rules first, local model second: deterministic checks answer yes / no / unsure; only unsure
-  questions reach the local decision model (Liquid d1-2B via llama.cpp).
-- Eval harness: 5 tasks x 3 arms (`off`, `rules`, `decider`) through real Hermes chats.
+- Reflexes after every navigation, all deterministic: reject cookie banners, wait out loading pages,
+  stop on bot walls and error pages. Nothing to install beyond the browser.
+- Eval harness: 10 tasks (5 local fixtures, 5 read-only live sites), reflexes off vs on, through real
+  Hermes chats.
 
 ## 3. Key decisions and why
 
@@ -32,9 +31,7 @@ Two costs in Hermes's browser automation:
 | JSON step list | Python snippets like `browser_exec` | No in-process code execution; passes catalog review; deterministic evals |
 | Gecko only in v1 | Chromium via chromedriver too | `browser_exec` already covers Chromium; chromedriver adds a version-matched install for no new users |
 | Reject cookies by default | Accept (fewer broken pages) | Privacy-first audience; consent is the user's choice, not the agent's |
-| Rules before the model | Model on every page | Rules settle most pages in milliseconds; the model is reserved for ambiguity |
-| Ask only unsure questions | Ask all three every time | Each question re-reads the page: 1 question 231 ms vs 3 questions 802 ms on an M3 |
-| llama.cpp primary, Ollama secondary | Ollama only | d1 support landed in llama.cpp first; same `/v1/systemone` format, so both work |
+| Rules only, no local model | Rules + a local decision model | Measured: the model rarely changed an outcome and cost a 1.1 GB install (section 5) |
 | Release the browser every turn | Hold one session | Gecko keeps one session forever and the gateway exits via `os._exit` |
 | Dropped: SearXNG, sidebar UI | Build them | Not needed for the plugin's job; Hermes already has search and chat surfaces |
 
@@ -49,28 +46,45 @@ Two costs in Hermes's browser automation:
 - **Gecko doesn't implement BiDi's `innerText` locator yet.** Fix: text targets resolved in-page.
 - **"Interactive" isn't "loading".** News sites hold the load event for slow third-party scripts;
   treating that as loading would add 8 s to every visit.
+- **YAML reads `off` as `false`.** `hermes config set ... reflexes off` silently did nothing until the
+  plugin learned to read booleans; the eval's per-chat mode check caught it.
 - **Plugin tool schemas are always deferred in Hermes**, adding one fixed round trip per chat.
-- **Latency reality:** ~1.2 ms per input token for d1-2B Q4_K_M on a base M3, so ~230 ms per
-  question, not 25-50 ms. Still roughly 10x cheaper than an LLM turn, with zero tokens.
+- **Real tasks spend their turns on widgets, not chores.** Google Flights took 20-26 LLM calls and
+  ~400k prompt tokens per run; Booking ~13 calls. Date pickers and autocomplete fields dominate.
 
-## 5. Results
+## 5. The local decider: built, measured, deferred
+
+A local decision model (Liquid d1-2B Q4_K_M via llama.cpp, `/v1/systemone`) answered "cookie
+banner?", "CAPTCHA?", "still loading?" whenever the rules were unsure. Code: branch `experiment/decider`.
+
+- **Accurate as a classifier:** 14/15, 15/15 and 14/15 on 15 labelled pages; ~250-310 ms per question
+  on an Apple M3 (~1.2 ms per input token; each extra question re-reads the page).
+- **Rarely needed:** the rules were never wrong when firm (42/42) and unsure on 3 of 45 answers.
+- **Rarely decisive:** in a 40-chat eval it was called 19 times and changed an outcome twice, both on
+  a fixture built for it. Overall: LLM calls -1%, wall time +3%, prompt tokens -2% vs rules alone.
+- **Cost:** a 1.1 GB model, a background server (~1.5 GB RAM), six settings, its own failure modes.
+- **Where it could matter:** a *decider-first* loop (Browser Use's jev-ultrafast design), where the
+  decision model picks each click and the LLM only writes text. A quick grounding test with d1-2B
+  picked the right element for 9 of 15 intents: promising on speed and cost, not yet on accuracy.
+
+## 6. Results
 
 Model: ✏️ · Runs per task and arm: ✏️ · Hardware: Apple M3, 16 GB
 
 ✏️ Paste the "All tasks" table and the per-task table from `evals/results/eval-<time>.md`.
 
-| arm | success | LLM calls | wall s | input tokens | decider calls |
-|---|---|---|---|---|---|
-| off | | | | | |
-| rules | | | | | |
-| decider | | | | | |
+| arm | success | LLM calls | wall s | prompt tokens | banners rejected | waited ms |
+|---|---|---|---|---|---|---|
+| reflexes off | | | | | | |
+| reflexes on | | | | | | |
 
-*Reading the numbers:* ✏️ Where did the reflexes save turns? Where did the model add value over the
-rules (and where did it only add latency)? What did the control task cost?
+*Reading the numbers:* ✏️ Where did the reflexes save turns? What did the control task cost? What
+does the live-site column say about chores vs. widgets?
 
-## 6. Limits and next steps ✏️
+## 7. Limits and next steps ✏️
 
-- Two-layer consent dialogs ("Manage options" → "Reject all") are left open.
+- Two-layer consent dialogs ("Manage options" -> "Reject all") and banners in unrecognised wording
+  are left open.
 - Element numbers don't survive across turns (Gecko ids change per session).
-- Ideas: offer the reflexes to `browser_exec` through a Hermes hook; a larger eval on live sites;
-  per-site memory of consent choices.
+- Ideas: widget helpers (date picker, autocomplete) for the turns real tasks actually spend; a
+  decider-first loop with a larger decision model; offering the reflexes to `browser_exec`.
