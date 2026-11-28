@@ -1,0 +1,82 @@
+---
+name: bidi-browser
+description: "Drive Zen, Firefox or LibreWolf with bidi_exec: batch steps, number-based targets, recipes."
+version: 0.1.0
+author: meliksahgurtemel
+license: MIT
+metadata:
+  hermes:
+    tags: [browser, zen, firefox, webdriver-bidi, automation]
+---
+
+# Driving the browser with `bidi_exec`
+
+`bidi_exec` runs a **list of steps** in one call. Every call costs a model turn, so put every step
+you can predict into the same call, and only stop when you need to read a result before deciding.
+
+## The loop
+
+1. **Look:** `[{"goto": "https://site"}, {"interactive_elements": {}}]`. You get numbered lines such as
+   `[4] textbox "Search"` and `[7] button "Sign in"`.
+2. **Act and check in one call:** `[{"fill": {"target": 4, "text": "zen browser", "submit": true}},
+   {"page_text": {"max_chars": 4000}}]`.
+3. **Repeat** only when the page changed in a way you could not predict.
+
+Element numbers belong to the latest `interactive_elements` on the current tab. After a navigation
+they are cleared. If a step says an element is gone, run `interactive_elements` again.
+
+## Targets
+
+| Form | Example | Use when |
+|---|---|---|
+| number | `7` | you just listed elements (best) |
+| `text:` | `"text:Accept all"` | you know the visible label |
+| `role:` | `"role:button:Sign in"` | a button or link with a known accessible name |
+| `css:` or bare | `"css:#email"`, `"#email"` | you know a stable id or selector |
+| `xpath:` | `"xpath://a[contains(., 'Next')]"` | nothing else fits |
+
+## Reading pages cheaply
+
+- Prefer `page_text` (readable text, trimmed) and `interactive_elements` (what you can act on).
+  Pass `{"interactive_elements": {"filter": "price"}}` to see only matching elements.
+- Use `{"screenshot": {}}` only for visual questions (layout, charts, images, CAPTCHAs). It costs far
+  more tokens than text.
+- Use `{"js": "…"}` for precise extraction, e.g.
+  `{"js": "[...document.querySelectorAll('h2')].map(h => h.innerText)"}`.
+
+## Recipes
+
+**Search a site**
+```json
+[{"goto": "https://en.wikipedia.org"},
+ {"fill": {"target": "css:input[name=search]", "text": "WebDriver BiDi", "submit": true}},
+ {"page_text": {"max_chars": 3000}}]
+```
+
+**Wait for something slow**
+```json
+[{"click": 12}, {"wait_for": {"text": "Order confirmed", "timeout_ms": 15000}}, {"page_text": {}}]
+```
+
+**Infinite scroll**
+```json
+[{"scroll": "down"}, {"wait": 800}, {"scroll": "down"}, {"wait": 800}, {"interactive_elements": {"filter": "article"}}]
+```
+
+**Work in a second tab**
+```json
+[{"new_tab": "https://example.com"}, {"page_text": {}}, {"tabs": {}}]
+```
+Then use `{"switch_tab": 1}` to go back.
+
+## Rules
+
+- The browser is a separate automation profile, not the user's everyday browser. It has no saved
+  logins unless the user signed in there.
+- Never type passwords, card numbers or other secrets the user did not give you for this task.
+  Ask the user to sign in themselves in the browser window.
+- Do not try to solve CAPTCHAs. Report them and ask the user to solve them in the window.
+- If a step reports `dialog` or `dialog_open`, handle it with `{"dialog": {"accept": true}}` (or
+  `false`) before anything else.
+- If `bidi_exec` reports a connection error, call `bidi_status` and give the user its
+  `start_command`.

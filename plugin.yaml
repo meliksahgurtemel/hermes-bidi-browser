@@ -1,0 +1,57 @@
+name: bidi-browser
+version: "0.1.0"
+manifest_version: 2
+api_version: 1
+description: >-
+  Drive Zen, Firefox and LibreWolf from Hermes over the W3C WebDriver BiDi standard (Hermes's
+  built-in browser_exec covers Chromium only), with an optional local decision model that clears
+  cookie banners and waits out spinners without spending LLM turns.
+author: meliksahgurtemel
+license: MIT
+homepage: https://github.com/meliksahgurtemel/hermes-bidi-browser
+kind: standalone
+requires_hermes: ">=0.21.5"
+tags: [browser, webdriver-bidi, firefox, zen, gecko, automation]
+
+python_dependencies:
+  - "websockets>=13,<16"
+
+# Keep in sync with register() in __init__.py.
+provides_tools:
+  - bidi_exec
+  - bidi_status
+provides_hooks:
+  - on_session_end
+
+config_schema:
+  connection_mode:
+    type: str
+    default: "direct"
+    description: >-
+      "direct" connects to a Gecko browser's BiDi WebSocket (ws_url). "webdriver" (experimental)
+      starts a session through any WebDriver BiDi server, such as geckodriver (webdriver_url).
+  ws_url:
+    type: str
+    default: "ws://127.0.0.1:9222/session"
+    description: BiDi WebSocket of a Gecko browser started with --remote-debugging-port. Use 127.0.0.1, not localhost.
+  webdriver_url:
+    type: str
+    default: "http://127.0.0.1:4444"
+    description: WebDriver server used when connection_mode is "webdriver".
+  browser_binary:
+    type: str
+    default: ""
+    description: >-
+      Optional browser executable passed to the WebDriver server in "webdriver" mode. Empty uses
+      the driver's default browser.
+  command_timeout_s:
+    type: float
+    default: 30
+    description: Seconds to wait for a single BiDi command before giving up.
+  idle_release_s:
+    type: float
+    default: 300
+    description: >-
+      Release the browser's automation session after this many idle seconds (0 = never). Gecko
+      allows one session at a time, so this lets other clients use the browser between tasks. The
+      next call reconnects automatically; element numbers from before are dropped.
