@@ -241,6 +241,10 @@ def main() -> int:
     spec = json.loads((HERE / "tasks.json").read_text(encoding="utf-8"))["tasks"]
     if args.report:
         rows = [json.loads(line) for line in args.report.read_text(encoding="utf-8").splitlines() if line.strip()]
+        by_id = {t["id"]: t for t in spec}
+        for row in rows:  # re-grade saved answers with the current graders
+            if row.get("answer") is not None and row["task"] in by_id:
+                row["success"] = grade(row["answer"], by_id[row["task"]])
         print(summarize(rows, [t["id"] for t in spec], [a for a in ARMS if any(r["arm"] == a for r in rows)]))
         return 0
 
