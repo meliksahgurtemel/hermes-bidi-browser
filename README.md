@@ -17,6 +17,12 @@ drivers to install.
 > (including why Chromium and a local 2B decision model were cut from v1, and what the live evals
 > revealed about where browser agents actually spend tokens).
 
+## Demo
+
+Hermes driving Firefox over WebDriver BiDi to compare summer JFK to Barcelona flights across multiple sites (10x speed):
+
+https://github.com/user-attachments/assets/570a2096-cf5e-4b88-9906-97dba8233009
+
 ## How it works
 
 ```mermaid
