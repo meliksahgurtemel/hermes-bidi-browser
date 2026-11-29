@@ -9,9 +9,6 @@ After a navigation (and, more lightly, after a click or key press) the step runn
 Every question is answered by deterministic rules (known consent platforms, CAPTCHA iframes,
 HTTP status, spinners). The rules answer True, False or None (unsure); unsure counts as "no", so
 the reflex only acts on what it recognises. Modes: ``on`` (default) and ``off``.
-
-A local decision model for the unsure cases was built and measured (see the
-``experiment/decider`` branch); it changed an outcome too rarely to justify its setup cost.
 """
 
 from __future__ import annotations

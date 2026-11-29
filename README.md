@@ -14,8 +14,8 @@ drivers to install.
 | `bidi_exec` (this plugin) | experimental, needs `chromedriver` | built in, nothing to install |
 
 > **Looking for the product story, tradeoffs, and A/B eval data?** Read [TEARDOWN.md](TEARDOWN.md)
-> (including why Chromium and a local 2B decision model were cut from v1, and what the live evals
-> revealed about where browser agents actually spend tokens).
+> (including why Chromium was cut from v1, the hosted cloud decider-first benchmark, and what the
+> live evals revealed about where browser agents actually spend tokens).
 
 ## Demo
 
@@ -147,16 +147,12 @@ python evals/run_eval.py --runs 2
 
 ## Roadmap: hybrid System 1 -> System 2 loop
 
-Two decision-model prototypes were built and benchmarked off `main`:
-
-- **`experiment/decider` (local 2B fallback):** `Liquid d1-2B` via `llama.cpp` as a reflex fallback
-  classifier was accurate on labelled pages (14/15) but rarely changed an outcome (2 of 19 calls)
-  while adding a 1.1 GB model and background server, so it was cut from `main`.
-- **`experiment/cloud-decider` (hosted System-One loop):** A full `jev-ultrafast`-style action loop
-  over OpenRouter's Decisions API (`liquid/d1.2`, `liquid/d1.2-ultra`, `typesafe/jev-1.14`,
-  `pplx-decider-v1.3:free`) ran standard search/read/banner tasks **5–14x faster** than `gpt-6.1-sol`
-  (`0.8–5.0 s`, `~$0.0003–$0.001/task`), while coupled date-picker widgets (Google Flights, Booking)
-  still required stateful frontier planning even with Set-of-Mark vision.
+A full `jev-ultrafast`-style System-One browser loop over OpenRouter's Decisions API
+(`liquid/d1.2`, `liquid/d1.2-ultra`, `typesafe/jev-1.14`, `pplx-decider-v1.3:free`) is available
+on the `experiment/cloud-decider` branch. Across the 10-task benchmark, text-only cloud deciders
+ran standard search, reading, and unlabelled consent-wall tasks **5–14x faster** than `gpt-6.1-sol`
+(`0.8–5.0 s`, `~$0.0003–$0.001/task`), while coupled date-picker widgets (Google Flights, Booking)
+still required stateful frontier planning even with Set-of-Mark vision.
 
 See [TEARDOWN.md](TEARDOWN.md) for the full benchmark tables and the resulting 3-tier roadmap
 (local reflexes -> text-only cloud decider fast-path -> frontier LLM escalation).

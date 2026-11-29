@@ -1,6 +1,6 @@
 # Product Teardown: hermes-bidi-browser
 
-A product and engineering teardown of building a Gecko browser automation plugin for [Hermes Agent](https://github.com/NousResearch/hermes-agent), running controlled A/B evals on real chats, cutting an underperforming AI feature, and translating the findings into recommendations for Hermes core.
+A product and engineering teardown of building a Gecko browser automation plugin for [Hermes Agent](https://github.com/NousResearch/hermes-agent), running controlled A/B evals on real chats, benchmarking hosted System-One decision models head-to-head against a frontier LLM, and translating the findings into recommendations for Hermes core.
 
 ---
 
@@ -30,7 +30,7 @@ Hermes Agent's browser automation has two gaps that directly affect adoption, la
 | **Gecko-only in v1** | Support Chromium out of the box too | Initially aimed for one cross-engine plugin, but Chromium BiDi still requires a version-matched external driver (`chromedriver`), whereas Gecko speaks BiDi natively with nothing extra to install. Adding driver setup friction to duplicate Hermes's built-in `browser_exec` wasn't worth it. |
 | **Structured JSON step list** | Executing Python snippets like `browser_exec` | Eliminates arbitrary code execution in the Hermes host process, passes plugin catalog security checks cleanly, and makes batching/evals deterministic. |
 | **Reject cookies by default** | Accept by default (fewer edge cases) | Privacy-first users shouldn't have an agent silently consent to tracking on their behalf. Accept-only banners are left open unless the user sets `cookie_policy: accept`. |
-| **Rule-based reflexes only on `main`** | Rules + local 2B decision model | Measured the local 2B fallback model in A/B evals: it barely moved metrics while adding a 1.1 GB install and background server (Section 5). |
+| **Rule-based reflexes on `main`, decider-first on a separate branch** | Replace the frontier LLM loop with a pure decision-model loop | Hosted decision models were 5–14× faster on standard search/read tasks, but stateless System-One loops still failed coupled date-picker widgets even with Set-of-Mark vision (Section 5). Keeping `main` deterministic and zero-API-key protects reliability while pointing to a hybrid System 1 -> System 2 escalation design. |
 | **Release the BiDi session every turn** | Hold one persistent session | Gecko allows one BiDi session at a time, never drops it on its own, and Hermes's gateway exits via `os._exit` without running `atexit`. Releasing per turn prevents orphaned browser locks. |
 | **Background tabs + park-and-continue handoff via `clarify`** | Raise the browser window on `new_tab` / CAPTCHA, or block inside a tool call | Stealing OS focus while the user works elsewhere breaks trust in a desktop agent, and blocking inside a browser tool call risks timeouts and prevents working on other tabs. Running silently in the background, parking blocked tabs while finishing independent sites, and prompting via Hermes's `clarify` tool lets the user step in on their own schedule. |
 | **Dropped: SearXNG, sidebar UI** | Bundle search & UI surfaces | Out of scope for a browser-control plugin. Hermes already owns search and chat surfaces. |
@@ -51,23 +51,13 @@ Building and validating the plugin against real Hermes sessions uncovered both b
 
 ---
 
-## 5. The Decision Model Experiments: Local Fallback vs. Cloud Decider-First
+## 5. The Cloud Decider-First Experiment (`experiment/cloud-decider`)
 
-My original idea was a **decider-first loop**: route each browser step through a fast, specialized decision model first (for element grounding, checking page state, and picking clicks) and only escalate to the frontier LLM for planning and text generation, similar to Browser Use's [jev-ultrafast](https://github.com/browser-use/jev-ultrafast) design.
+To test whether a fast, specialized System-One decision model can replace frontier LLM turns inside the browser loop (similar to Browser Use's [jev-ultrafast](https://github.com/browser-use/jev-ultrafast) architecture), I built a full decider-first browser runner on branch `experiment/cloud-decider` (`decider.py` + `evals/bench_cloud_decider.py`) over OpenRouter's Decisions API (`POST /api/alpha/decisions`).
 
-### Phase 1: Local 2B fallback classifier (`experiment/decider`)
+On every step, the decision model receives the goal, current URL, scroll-aware page text excerpt, numbered interactive elements, and recent action history, and selects the next operation (`click`, `fill`, `select`, `scroll_down`, `wait`, `done`, `blocked`), target element index, and `fill_mode` (`submit` vs. `pause` for autocomplete) in one ~250–400 ms round trip. A small text helper (`google/gemini-2.5-flash-lite`) is called only when typing into a field or picking a `<select>` option, while local deterministic reflexes stay active underneath.
 
-In the first prototype (preserved on branch `experiment/decider`), `Liquid d1-2B Q4_K_M` via `llama.cpp` was wired as a **local fallback classifier inside the reflex layer**, answering "cookie banner?", "CAPTCHA?", or "still loading?" only when deterministic rules were unsure.
-
-What measuring it showed:
-- **Good as a classifier:** 14/15, 15/15, and 14/15 accuracy on 15 labelled pages at ~250–310 ms per question on an Apple M3 (~1.2 ms per input token).
-- **Rarely needed in the fallback role:** Deterministic rules were 42/42 when firm and unsure on only 3 of 45 checks.
-- **Negligible end-to-end impact as a fallback:** Across a 40-chat eval it fired 19 times and changed an outcome twice (both on a synthetic fixture). Overall delta vs. rules alone: **LLM calls -1%, wall time +3%, prompt tokens -2%**.
-- **Too heavy for that gain:** Required a 1.1 GB model download, a background server (~1.5 GB RAM), and six extra settings, so it was cut from `main`.
-
-### Phase 2: True cloud decider-first loop + Set-of-Mark vision (`experiment/cloud-decider`)
-
-Because Phase 1 wasn't a fair test of the decider-first concept, I built the full System-One action loop on branch `experiment/cloud-decider` (`decider.py` + `evals/bench_cloud_decider.py`) over OpenRouter's Decisions API (`POST /api/alpha/decisions`), with a small text helper (`google/gemini-2.5-flash-lite`) invoked only when typing into an input or picking a `<select>` option. I benchmarked four hosted decision models head-to-head across all 10 tasks in `evals/tasks.json` (plus a follow-up **Set-of-Mark vision** run on the two widget-heavy travel tasks):
+I benchmarked four hosted decision models head-to-head across all 10 tasks in `evals/tasks.json`, plus a follow-up **Set-of-Mark vision** run (`--vision`, painting red numbered boxes onto JPEG viewport screenshots) on the two widget-heavy travel tasks:
 
 | Model (text-only, 10 tasks) | Pass rate | Median wall s | Median cost / task | `live_amazon` | `live_allrecipes` | `live_guardian` | `consent_unlabelled` |
 |---|---:|---:|---:|---|---|---|---|
@@ -116,7 +106,7 @@ Building a stateful browser plugin end-to-end surfaced four concrete product opp
    - *Problem:* Gateway restarts call `os._exit`, skipping `atexit` and leaving external resources (browser sessions, sockets, subprocesses) orphaned. Also, `hermes config set` stores bare `off`/`on` as YAML booleans even when `config_schema` declares `type: str`.
    - *Proposal:* Add a bounded `on_shutdown` plugin lifecycle hook before gateway exit and quote string values in `hermes config set` when `config_schema` specifies `str`.
 2. **P1: Widget-aware browser primitives & System 1 → System 2 escalation**
-   - *Problem:* Live travel/e-commerce tasks spend 70%+ of their turns and ~300k–400k prompt tokens fighting custom date pickers and typeahead fields, and our Phase 2 experiment showed stateless cloud deciders (even with Set-of-Mark vision) cannot reliably complete coupled calendar flows alone.
+   - *Problem:* Live travel/e-commerce tasks spend 70%+ of their turns and ~300k–400k prompt tokens fighting custom date pickers and typeahead fields, and our cloud decider experiment showed stateless decision models (even with Set-of-Mark vision) cannot reliably complete coupled calendar flows alone.
    - *Proposal:* Pair a fast text-only System-One decider fast-path (for the 70–80% of single-intent search/read tasks, 5–14× faster) with higher-level widget primitives and automatic escalation to the frontier LLM when a multi-step widget stalls.
 3. **P2: Converge built-in `browser_exec` onto WebDriver BiDi + core reflexes**
    - *Problem:* CDP locks Hermes core to Chromium while W3C WebDriver BiDi is now the cross-engine standard supported natively in Gecko and via Chrome/WebDriver.
