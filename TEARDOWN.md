@@ -51,20 +51,41 @@ Building and validating the plugin against real Hermes sessions uncovered both b
 
 ---
 
-## 5. The Decision Model Experiment: Built, Measured, Deferred
+## 5. The Decision Model Experiments: Local Fallback vs. Cloud Decider-First
 
 My original idea was a **decider-first loop**: route each browser step through a fast, specialized decision model first (for element grounding, checking page state, and picking clicks) and only escalate to the frontier LLM for planning and text generation, similar to Browser Use's [jev-ultrafast](https://github.com/browser-use/jev-ultrafast) design.
 
-In the first prototype (preserved on branch `experiment/decider`), the decision model (`Liquid d1-2B Q4_K_M` via `llama.cpp`) was wired differently, as a **local fallback classifier inside the reflex layer**, answering "cookie banner?", "CAPTCHA?", or "still loading?" only when deterministic rules were unsure.
+### Phase 1: Local 2B fallback classifier (`experiment/decider`)
+
+In the first prototype (preserved on branch `experiment/decider`), `Liquid d1-2B Q4_K_M` via `llama.cpp` was wired as a **local fallback classifier inside the reflex layer**, answering "cookie banner?", "CAPTCHA?", or "still loading?" only when deterministic rules were unsure.
 
 What measuring it showed:
 - **Good as a classifier:** 14/15, 15/15, and 14/15 accuracy on 15 labelled pages at ~250–310 ms per question on an Apple M3 (~1.2 ms per input token).
 - **Rarely needed in the fallback role:** Deterministic rules were 42/42 when firm and unsure on only 3 of 45 checks.
 - **Negligible end-to-end impact as a fallback:** Across a 40-chat eval it fired 19 times and changed an outcome twice (both on a synthetic fixture). Overall delta vs. rules alone: **LLM calls -1%, wall time +3%, prompt tokens -2%**.
 - **Too heavy for that gain:** Required a 1.1 GB model download, a background server (~1.5 GB RAM), and six extra settings, so it was cut from `main`.
-- **Initial signal on the original decider-first idea:** A quick grounding test with local `d1-2B` picked the right element on **9/15 intents**, promising on speed and cost, not yet accurate enough to ship.
 
-**Product takeaway:** What failed wasn't the decider-first concept. It was pairing a small quantized local 2B model with a fallback-only role where rules already covered 90%+ of cases. Testing the true **decider-first loop** with a stronger hosted decision model (for example, larger Liquid `d1` / `jev` models via OpenRouter) removes the 1.1 GB local setup burden and is the most promising next experiment for cutting turns on widget-heavy tasks.
+### Phase 2: True cloud decider-first loop + Set-of-Mark vision (`experiment/cloud-decider`)
+
+Because Phase 1 wasn't a fair test of the decider-first concept, I built the full System-One action loop on branch `experiment/cloud-decider` (`decider.py` + `evals/bench_cloud_decider.py`) over OpenRouter's Decisions API (`POST /api/alpha/decisions`), with a small text helper (`google/gemini-2.5-flash-lite`) invoked only when typing into an input or picking a `<select>` option. I benchmarked four hosted decision models head-to-head across all 10 tasks in `evals/tasks.json` (plus a follow-up **Set-of-Mark vision** run on the two widget-heavy travel tasks):
+
+| Model (text-only, 10 tasks) | Pass rate | Median wall s | Median cost / task | `live_amazon` | `live_allrecipes` | `live_guardian` | `consent_unlabelled` |
+|---|---:|---:|---:|---|---|---|---|
+| **Frontier baseline (`gpt-6.1-sol`)** | **10/10** | 15.0 s | frontier LLM | 23.7 s (56k tok) | 13.9 s (39k tok) | 11.5 s (31k tok) | 16.1 s (42k tok) |
+| `liquid/d1.2` | **8/10** | 3.5 s | **$0.00031** | **8.1 s** ($0.0007) | **2.8 s** ($0.0003) | **1.6 s** ($0.0003) | **1.9 s** ($0.00007) |
+| `liquid/d1.2-ultra` | 7/10 | 3.7 s | $0.00042 | **5.0 s** ($0.0011) | **2.8 s** ($0.0005) | **1.7 s** ($0.0004) | **1.8 s** ($0.00010) |
+| `typesafe/jev-1.14` | 7/10 | **3.4 s** | $0.00059 | **4.4 s** ($0.0012) | **2.2 s** ($0.0006) | **0.8 s** ($0.0006) | **1.4 s** ($0.00013) |
+| `perplexity/pplx-decider-v1.3:free` | 7/10 | 3.6 s | **$0.00015** | **7.4 s** ($0.0003) | **2.8 s** ($0.0001) | **1.7 s** ($0.0002) | **1.7 s** ($0.00004) |
+
+What measuring the cloud decider-first loop showed:
+- **Massive speedup and cost drop on standard browsing (7–8/10 tasks):** On search, reading, e-commerce lookup, and unlabelled consent walls (including the German `consent_unlabelled` gap regex rules miss), text-only cloud deciders were **5–14× faster** than `gpt-6.1-sol` at **~$0.0003–$0.001 per task**. `typesafe/jev-1.14` was fastest per step (~230–260 ms), `liquid/d1.2` had the highest full-suite pass rate (8/10, including clicking the W3C citation on Wikipedia to find `2018`), and `pplx-decider-v1.3:free` matched 7/10 with `$0` decider spend.
+- **Pure System-One still hits a ceiling on coupled calendar widgets (`live_google_flights`, `live_booking`):** Text-only `jev-1.14` and `d1.2-ultra` got close on Google Flights (reaching `AJET €55` in 16.5 s and `€55` in 21.9 s before hitting the step cap), and three models reached Booking's Lisbon overview page (`€224.60`) without committing the exact target dates.
+- **Set-of-Mark vision (`--vision`) did not unlock date pickers:** Painting red numbered bounding boxes on elements and sending JPEG screenshots to all four multimodal deciders on `live_google_flights` and `live_booking` yielded **0/4** passes on Google Flights and **0/4** date-committed passes on Booking (`liquid/d1.2` triggered the auto-grader only via Booking's default-date `/city/pt/lisbon.html` page), while increasing per-step latency from ~250–400 ms to ~500–1,000 ms and roughly doubling cost.
+
+**Product takeaway (the 3-tier boundary):** The bottleneck on travel date pickers is **stateful multi-step planning** (tracking which coupled form fields are committed vs. dirty across 10+ UI mutations), not perception or visual grounding. That points to a clean **3-tier hybrid architecture** rather than replacing the frontier LLM outright:
+1. **System 0 (local deterministic reflexes):** ~0 ms, `$0` for known cookie banners, spinners, and CAPTCHA fast-fail.
+2. **System 1 (text-only cloud decider, `liquid/d1.2` or `typesafe/jev-1.14`):** ~250–400 ms, `~$0.0003/task` fast-path for standard search, reading, and unlabelled banners (5–14× faster than a frontier LLM).
+3. **System 2 (frontier LLM via `bidi_exec`):** Escalation path for stateful multi-step widgets (calendars, multi-field forms) whenever System 1 hits a step cap or low confidence.
 
 ---
 
@@ -94,9 +115,9 @@ Building a stateful browser plugin end-to-end surfaced four concrete product opp
 1. **P1: Stateful plugin shutdown hook & typed config writes**
    - *Problem:* Gateway restarts call `os._exit`, skipping `atexit` and leaving external resources (browser sessions, sockets, subprocesses) orphaned. Also, `hermes config set` stores bare `off`/`on` as YAML booleans even when `config_schema` declares `type: str`.
    - *Proposal:* Add a bounded `on_shutdown` plugin lifecycle hook before gateway exit and quote string values in `hermes config set` when `config_schema` specifies `str`.
-2. **P1: Widget-aware browser primitives (date pickers, comboboxes, autocomplete)**
-   - *Problem:* Live travel/e-commerce tasks spend 70%+ of their turns and ~300k–400k prompt tokens fighting custom date pickers and typeahead fields.
-   - *Proposal:* Invest in higher-level interaction primitives (or a hosted decider-first grounding loop) for multi-step widgets rather than optimizing single-click chore handlers further.
+2. **P1: Widget-aware browser primitives & System 1 → System 2 escalation**
+   - *Problem:* Live travel/e-commerce tasks spend 70%+ of their turns and ~300k–400k prompt tokens fighting custom date pickers and typeahead fields, and our Phase 2 experiment showed stateless cloud deciders (even with Set-of-Mark vision) cannot reliably complete coupled calendar flows alone.
+   - *Proposal:* Pair a fast text-only System-One decider fast-path (for the 70–80% of single-intent search/read tasks, 5–14× faster) with higher-level widget primitives and automatic escalation to the frontier LLM when a multi-step widget stalls.
 3. **P2: Converge built-in `browser_exec` onto WebDriver BiDi + core reflexes**
    - *Problem:* CDP locks Hermes core to Chromium while W3C WebDriver BiDi is now the cross-engine standard supported natively in Gecko and via Chrome/WebDriver.
    - *Proposal:* Adopt BiDi as the core browser transport and fold lightweight deterministic reflexes (cookie reject, spinner wait, CAPTCHA/error fast-fail) into the built-in browser tool.
@@ -111,4 +132,4 @@ Building a stateful browser plugin end-to-end surfaced four concrete product opp
 - **Two-layer consent flows** ("Manage options" → "Reject all") and unrecognised non-English wording are intentionally left to the agent rather than risking wrong clicks.
 - **Element numbers don't survive across turns** because Gecko re-issues node IDs per session when the browser is released between turns.
 - **Next benchmark:** Re-run `evals/run_eval.py --runs 3` with the new per-chat `storage.deleteCookies` reset to measure live-site banner dismissal cleanly.
-- **Next architecture bet:** Prototype a **decider-first loop** using a hosted decision model (e.g., via OpenRouter) specifically benchmarked on the widget-heavy `live_google_flights` and `live_booking` tasks.
+- **Next architecture bet:** Ship an opt-in `bidi_agent` fast-path tool (building on `experiment/cloud-decider`) that runs a text-only System-One loop (`liquid/d1.2` or `typesafe/jev-1.14`) and automatically hands back to Hermes's frontier LLM via `bidi_exec` whenever it hits a step cap or stateful widget.

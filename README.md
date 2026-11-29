@@ -145,22 +145,26 @@ and per-task numbers.
 python evals/run_eval.py --runs 2
 ```
 
-## Roadmap: a decider-first loop
+## Roadmap: hybrid System 1 -> System 2 loop
 
-A local decision model (`Liquid d1-2B` via `llama.cpp`) was built and measured on the
-`experiment/decider` branch as a reflex fallback classifier. It was accurate on labelled pages
-(14/15) but rarely changed an outcome (2 of 19 calls) while adding a 1.1 GB model and background
-server, so it was left out of `main`.
+Two decision-model prototypes were built and benchmarked off `main`:
 
-The promising direction is a **decider-first loop**, where a stronger hosted decision model (e.g.,
-larger Liquid `d1` / `jev` via OpenRouter, avoiding local model setup) picks clicks and handles
-grounding while the frontier LLM only plans and writes text, as in Browser Use's
-[jev-ultrafast](https://github.com/browser-use/jev-ultrafast).
+- **`experiment/decider` (local 2B fallback):** `Liquid d1-2B` via `llama.cpp` as a reflex fallback
+  classifier was accurate on labelled pages (14/15) but rarely changed an outcome (2 of 19 calls)
+  while adding a 1.1 GB model and background server, so it was cut from `main`.
+- **`experiment/cloud-decider` (hosted System-One loop):** A full `jev-ultrafast`-style action loop
+  over OpenRouter's Decisions API (`liquid/d1.2`, `liquid/d1.2-ultra`, `typesafe/jev-1.14`,
+  `pplx-decider-v1.3:free`) ran standard search/read/banner tasks **5–14x faster** than `gpt-6.1-sol`
+  (`0.8–5.0 s`, `~$0.0003–$0.001/task`), while coupled date-picker widgets (Google Flights, Booking)
+  still required stateful frontier planning even with Set-of-Mark vision.
+
+See [TEARDOWN.md](TEARDOWN.md) for the full benchmark tables and the resulting 3-tier roadmap
+(local reflexes -> text-only cloud decider fast-path -> frontier LLM escalation).
 
 ## Development
 
 ```bash
-python -m unittest discover -s tests                     # offline tests (47 tests, no browser needed)
+python -m unittest discover -s tests                     # offline tests (51 tests, no browser needed)
 bash -n launchers/*.sh                                   # launcher syntax check
 ./launchers/launch_zen.sh --headless
 BIDI_LIVE=1 python -m unittest tests.test_live_zen tests.test_live_reflexes   # live, against Zen
