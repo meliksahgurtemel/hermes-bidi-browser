@@ -19,7 +19,7 @@ drivers to install.
 
 ## Demo
 
-Hermes driving Firefox over WebDriver BiDi to compare summer JFK to Barcelona flights across multiple sites (10x speed):
+Hermes driving Firefox over WebDriver BiDi to compare summer JFK to Barcelona flights across multiple sites:
 
 https://github.com/user-attachments/assets/570a2096-cf5e-4b88-9906-97dba8233009
 
