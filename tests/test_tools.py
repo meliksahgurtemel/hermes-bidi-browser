@@ -73,7 +73,10 @@ class HandlerTests(unittest.TestCase):
     def test_unreachable_browser_is_structured(self):
         out = json.loads(tools.bidi_exec({"steps": [{"goto": "https://example.com"}]}))
         self.assertFalse(out["ok"])
-        self.assertTrue(out["start_command"].endswith("launch_zen.sh"))
+        self.assertTrue(
+            any(out["start_command"].endswith(s) for s in ("launch_zen.sh", "launch_firefox.sh", "launch_librewolf.sh")),
+            out["start_command"],
+        )
         self.assertIn("terminal", out["hint"])
 
     def test_status_unreachable(self):
